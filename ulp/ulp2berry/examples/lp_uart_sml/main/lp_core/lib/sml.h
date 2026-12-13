@@ -153,6 +153,10 @@ extern "C"
    */
   int64_t smlOBISByUnit(signed char *scaler, sml_units_t unit);
   float smlPow(int64_t val, signed char scaler);
+  /*! Copy OBIS code, unit, scaler and raw value of the last list entry,
+   * whatever its unit. Returns false if it isn't a numeric reading. */
+  bool smlOBISRaw(unsigned char *obis, unsigned char *unit, signed char *scaler,
+                  int64_t *val);
   void smlOBISUnit(float *val, sml_units_t unit);
 
   // Be aware that double on Arduino UNO is just 32 bit

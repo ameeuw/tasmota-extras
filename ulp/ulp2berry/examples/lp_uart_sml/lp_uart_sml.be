@@ -30,6 +30,10 @@ class lp_uart_sml_class : ulp2berry.ulp2berry_class
     var last_fc               # last seen sml_frame_count
     var last_frame_ms         # millis() of the last good telegram (nil: none since load)
     var attach_ms             # millis() when the driver loaded/attached
+    var entry_ms              # per table slot: millis() of the last good telegram that had it
+    var last_hb               # last LP heartbeat and its rate per second
+    var hb_rate
+    var start_note            # why the binary was (re)loaded, for the UI
 
     # LP UART settings (fixed pins on the C6/C5, see init_lp_uart)
     static UART_RX = 4
@@ -45,6 +49,19 @@ class lp_uart_sml_class : ulp2berry.ulp2berry_class
     static OBIS_VALUES_ADDR = {{symbols.ulp_obis_values.address}}
     static FRAME_COUNT_ADDR = {{symbols.ulp_sml_frame_count.address}}
     static UNEXPECTED_COUNT_ADDR = {{symbols.ulp_sml_unexpected_count.address}}
+    static UNEXPECTED_TOTAL_ADDR = {{symbols.ulp_sml_unexpected_total.address}}
+    static CRC_ERROR_ADDR = {{symbols.ulp_sml_crc_error_count.address}}
+    static SEEN_MASK_ADDR = {{symbols.ulp_obis_seen_mask.address}}
+    static SCALERS_ADDR = {{symbols.ulp_obis_scalers.address}}
+    static LEARN_ADDR = {{symbols.ulp_learn.address}}
+    static LEARN_WORDS = {{symbols.ulp_learn.length}}
+    static LEARN_VALID_ADDR = {{symbols.ulp_learn_valid.address}}
+    static HEARTBEAT_ADDR = {{symbols.ulp_lp_heartbeat.address}}
+    static LOAD_STAMP_ADDR = {{symbols.ulp_lp_load_stamp.address}}
+    static VERSION_ADDR = {{symbols.ulp_lp_sml_version.address}}
+    static STACK_TOP_ADDR = {{symbols.ulp___stack_top.address}}
+    static LP_VERSION = 0x534D4C02      # lp_sml_version in main.c ("SML" + 2)
+    static LEARN_ENTRY_WORDS = 4        # sizeof(LearnEntry) = 16 bytes
     static OBIS_CONFIG_WORDS = 2       # sizeof(MeterConfig) = 8 bytes
     # .vector/.text/.rodata end where the first .data variable (obis_configs)
     # starts; this read-only part identifies the binary in LP RAM
@@ -86,17 +103,29 @@ class lp_uart_sml_class : ulp2berry.ulp2berry_class
     def init()
       self.lp_running = false
       self.names = {}
+      self.entry_ms = []
       self.attach_ms = tasmota.millis()
-      if self.lp_binary_present()
-        # same binary already in LP RAM: keep it running, keep its RAM
+      var present = self.lp_binary_present()
+      if present && self.lp_core_alive()
+        # same binary already running: keep it, keep its RAM
         self.lp_running = true
         self.lp_state = "attached"
         self.config_source = "LP RAM (kept, names from " + self.CONFIG_FILE + ")"
         self.load_names()
       else
+        self.start_note = present ? "binary in LP RAM but the LP core was stopped" : "binary not in LP RAM (power-on or new binary)"
         self.start_lp()
       end
       self.last_fc = self.get_frame_count()
+      self.last_hb = self.lp_running ? self.get_int(self.HEARTBEAT_ADDR) : 0
+      self.hb_rate = nil
+    end
+
+    # The LP main loop increments lp_heartbeat on every pass
+    def lp_core_alive()
+      var hb = self.get_int(self.HEARTBEAT_ADDR)
+      tasmota.delay(20)
+      return self.get_int(self.HEARTBEAT_ADDR) != hb
     end
 
     # Load and start the LP binary, then restore the table from the JSON file
@@ -108,15 +137,20 @@ class lp_uart_sml_class : ulp2berry.ulp2berry_class
         return false
       end
       self.init_ulp()
+      # when this binary was loaded (UTC), for "running since" after an attach
+      var utc = tasmota.rtc()["utc"]
+      self.set_int(utc > 1600000000 ? utc : 0, self.LOAD_STAMP_ADDR)
       self.lp_running = true
       self.lp_state = "loaded"
       self.last_frame_ms = nil
+      self.entry_ms = []
       self.restore_config()
       return true
     end
 
     # Explicit reload (UI/command): restarts the LP program and resets its RAM
     def reload_lp()
+      self.start_note = "reload requested"
       var ok = self.start_lp()
       self.attach_ms = tasmota.millis()
       self.last_fc = self.get_frame_count()
@@ -127,6 +161,7 @@ class lp_uart_sml_class : ulp2berry.ulp2berry_class
     # and the LP domain kept its RAM, e.g. across an HP software restart)
     def lp_binary_present()
       import ULP
+      if ULP.get_mem(self.VERSION_ADDR) != self.LP_VERSION return false end
       var code = self.get_code()
       if code.size() < self.CODE_WORDS * 4 return false end
       for i:0..self.CODE_WORDS-1
@@ -420,8 +455,10 @@ class lp_uart_sml_class : ulp2berry.ulp2berry_class
     # table move with them, so the UI shows no 0 until the next telegram.
     def write_table(entries)
       var old = {}
+      var old_ms = {}
       for c:self.get_table()
         old[c["obis"]] = self.get_obis_value(c["index"])
+        old_ms[c["obis"]] = self.entry_ms_at(c["index"])
       end
       var n = self.num_configs()
       # slot 0 unit = 0 stops the LP scan, so the table is never seen half-written
@@ -446,7 +483,11 @@ class lp_uart_sml_class : ulp2berry.ulp2berry_class
         self.set_obis_config(0, e["obis"], e["unit"], e["scaler"])   # enables the table again
       end
       self.names = {}
-      for e:entries self.names[e["obis"]] = e["name"] end
+      self.entry_ms = []
+      for e:entries
+        self.names[e["obis"]] = e["name"]
+        self.entry_ms.push(old_ms.find(e["obis"]))
+      end
     end
 
     # Validate, write to LP RAM (live) and save the JSON file.
@@ -529,11 +570,113 @@ class lp_uart_sml_class : ulp2berry.ulp2berry_class
 
     def every_second()
       if !self.lp_running return end
+      var now = tasmota.millis()
       var fc = self.get_frame_count()
       if fc != self.last_fc
         self.last_fc = fc
-        self.last_frame_ms = tasmota.millis()
+        self.last_frame_ms = now
+        # entries that were in this telegram
+        var mask = self.get_int(self.SEEN_MASK_ADDR)
+        while size(self.entry_ms) < self.num_configs() self.entry_ms.push(nil) end
+        for i:0..self.num_configs()-1
+          if mask & (1 << i) self.entry_ms[i] = now end
+        end
       end
+      var hb = self.get_int(self.HEARTBEAT_ADDR)
+      self.hb_rate = hb - self.last_hb
+      self.last_hb = hb
+    end
+
+    # seconds since entry `index` was last in a good telegram, or nil
+    def entry_ms_at(index)
+      return index < size(self.entry_ms) ? self.entry_ms[index] : nil
+    end
+
+    def entry_age(index)
+      var ms = self.entry_ms_at(index)
+      if ms == nil return nil end
+      return (tasmota.millis() - ms) / 1000
+    end
+
+    # scaler the meter sent for entry `index` in its last telegram
+    def meter_scaler(index)
+      var w = self.get_int(self.SCALERS_ADDR + index / 4)
+      var b = bytes(-4)
+      b.seti(0, w, 4)
+      return b.geti(index % 4, 1)
+    end
+
+    # Learn mode: numeric entries the LP core saw that aren't in the table
+    # (or are, with another unit). Each: {"obis","unit","scaler","raw","value"}
+    def get_learned()
+      import string
+      var out = []
+      if !self.lp_running return out end
+      var valid = self.get_int(self.LEARN_VALID_ADDR)
+      var n = self.LEARN_WORDS / self.LEARN_ENTRY_WORDS
+      var table = {}
+      for c:self.get_table() table[c["obis"]] = c["unit"] end
+      for k:0..n-1
+        if !(valid & (1 << k)) continue end
+        var a = self.LEARN_ADDR + k * self.LEARN_ENTRY_WORDS
+        var b = bytes(-8)
+        b.seti(0, self.get_int(a), 4)
+        b.seti(4, self.get_int(a + 1), 4)
+        var unit = b.get(6, 1)
+        if unit == 0 continue end
+        var hex = string.tolower(b[0..5].tohex())
+        var cfg_unit = table.find(hex)
+        if cfg_unit == unit continue end          # configured since: not news
+        var lo = self.get_int(a + 2)
+        var hi = self.get_int(a + 3)
+        var raw
+        if (hi == 0 && lo >= 0) || (hi == -1 && lo < 0)
+          raw = lo
+        else
+          raw = real(hi) * 4294967296.0 + (lo < 0 ? real(lo) + 4294967296.0 : real(lo))
+        end
+        var scaler = b.geti(7, 1)
+        var e = {"obis": hex, "unit": unit, "scaler": scaler, "raw": raw,
+                 "value": real(raw) * self.pow10(scaler)}
+        if cfg_unit != nil e["table_unit"] = cfg_unit end
+        out.push(e)
+      end
+      return out
+    end
+
+    static def pow10(n)
+      var r = 1.0
+      if n < 0
+        for i:1..-n r /= 10 end
+      else
+        for i:1..n r *= 10 end
+      end
+      return r
+    end
+
+    # LP stack: free region below __stack_top and its high-water mark. The
+    # stack starts zero-filled after ULP.load, so the lowest non-zero word
+    # above the static data marks the deepest use since load. The static
+    # data ends a few words after the last exported variable (not exported
+    # itself), so that end is approximate.
+    def stack_info()
+      var last = 0
+      for a:[self.OBIS_CONFIGS_ADDR + self.OBIS_CONFIGS_WORDS, self.OBIS_VALUES_ADDR + self.num_configs(),
+             self.FRAME_COUNT_ADDR + 1, self.UNEXPECTED_COUNT_ADDR + 1, self.UNEXPECTED_TOTAL_ADDR + 1,
+             self.CRC_ERROR_ADDR + 1, self.SEEN_MASK_ADDR + 1, self.SCALERS_ADDR + 3,
+             self.LEARN_ADDR + self.LEARN_WORDS, self.LEARN_VALID_ADDR + 1, self.HEARTBEAT_ADDR + 1,
+             self.LOAD_STAMP_ADDR + 1]
+        if a > last last = a end
+      end
+      var bottom = last + 8                 # skip the few unexported statics
+      var top = self.STACK_TOP_ADDR
+      var used = 0
+      if self.lp_running
+        var w = bottom
+        while w < top && self.get_int(w) == 0 w += 1 end
+        used = (top - w) * 4
+      end
+      return {"region": (top - last) * 4, "peak": used}
     end
 
     # seconds since the last good telegram seen since load/attach, or nil
@@ -544,13 +687,22 @@ class lp_uart_sml_class : ulp2berry.ulp2berry_class
 
     def diagnostics()
       var age = self.frame_age()
+      var run = self.lp_running
+      var st = self.stack_info()
       return {
-        "running": self.lp_running,
+        "running": run,
         "state": self.lp_state,
+        "note": self.start_note,
         "uart_error": self.uart_error,
         "rx": self.UART_RX, "tx": self.UART_TX, "baud": self.UART_BAUD,
         "frames": self.get_frame_count(),
-        "bad_bytes": self.lp_running ? self.get_unexpected_count() : 0,
+        "bad_bytes": run ? self.get_unexpected_count() : 0,
+        "bad_total": run ? self.get_int(self.UNEXPECTED_TOTAL_ADDR) : 0,
+        "crc": run ? self.get_int(self.CRC_ERROR_ADDR) : 0,
+        "hb_rate": self.hb_rate,
+        "loaded_utc": run ? self.get_int(self.LOAD_STAMP_ADDR) : 0,
+        "stack_region": st["region"],
+        "stack_peak": st["peak"],
         "age": age,
         "stale": age == nil || age > self.STALE_S,
         "since_s": (tasmota.millis() - self.attach_ms) / 1000,
@@ -705,6 +857,12 @@ if tasmota
   tasmota.add_cmd('sml_diag', lp_uart_sml_cmd_wrap(def (payload, payload_json)
     import json
     return json.dump({"sml_diag": lp_uart_sml.lp_uart_sml.diagnostics()})
+  end))
+
+  # sml_learn -> codes seen in telegrams that aren't in the table
+  tasmota.add_cmd('sml_learn', lp_uart_sml_cmd_wrap(def (payload, payload_json)
+    import json
+    return json.dump({"sml_learn": lp_uart_sml.lp_uart_sml.get_learned()})
   end))
 
   # sml_reload -> load the LP binary again (resets LP RAM), restore the JSON file

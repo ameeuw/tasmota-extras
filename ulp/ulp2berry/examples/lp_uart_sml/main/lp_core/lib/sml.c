@@ -458,6 +458,73 @@ int64_t smlOBISByUnit(signed char *scaler, sml_units_t unit)
   return val;
 }
 
+/* Read the entry of the last list (an SML_ListEntry: objName, status,
+ * valTime, unit, scaler, value, signature) without assuming a unit.
+ * Returns true only for a numeric reading with a 6-byte OBIS code, a 1-byte
+ * unit and scaler, and an integer value of 1..8 bytes. */
+bool smlOBISRaw(unsigned char *obis, unsigned char *unit, signed char *scaler,
+                int64_t *val)
+{
+  unsigned int i = 0;
+  unsigned char pos = 0, size, type, have = 0;
+  if (listPos < 8 || listBuffer[0] != 6)
+    return false;
+  memcpy(obis, &listBuffer[2], 6);
+  while (i + 2 <= listPos && pos < 6)
+  {
+    pos++;
+    size = listBuffer[i++];
+    type = listBuffer[i++];
+    if (type == SML_LISTSTART && size > 0)
+    {
+      /* a list inside the entry (e.g. valTime) counts as one element */
+      unsigned char skip = size;
+      while (skip > 0)
+      {
+        if (i + 2 > listPos)
+          return false;
+        unsigned char s2 = listBuffer[i];
+        i += 2;
+        if (i + s2 > listPos)
+          return false;
+        i += s2;
+        skip--;
+      }
+      continue;
+    }
+    if (i + size > listPos)
+      return false;
+    if (pos == 4)
+    {
+      if (size != 1)
+        return false;
+      *unit = listBuffer[i];
+      have |= 1;
+    }
+    else if (pos == 5)
+    {
+      if (size != 1)
+        return false;
+      *scaler = (signed char)listBuffer[i];
+      have |= 2;
+    }
+    else if (pos == 6)
+    {
+      if (size < 1 || size > 8 ||
+          (type != SML_DATA_SIGNED_INT && type != SML_DATA_UNSIGNED_INT))
+        return false;
+      uint64_t v =
+          (type == SML_DATA_SIGNED_INT && (listBuffer[i] & 0x80)) ? ~0ULL : 0;
+      for (unsigned char y = 0; y < size; y++)
+        v = (v << 8) | listBuffer[i + y];
+      *val = (int64_t)v;
+      have |= 4;
+    }
+    i += size;
+  }
+  return have == 7;
+}
+
 void smlOBISUnit(float *val, sml_units_t unit)
 {
   *val = smlPow(smlOBISByUnit(&sc, unit), sc);

@@ -37,18 +37,21 @@ class lp_uart_sml_config_class
     page_class().send_page()
   end
 
-  # GET /lp_uart_sml?st=1 -> {"v":{obis hex:[value, age s]}, "d":{diagnostics}}
+  # GET /lp_uart_sml?st=1 -> {"v":{obis hex:[value, age s, meter scaler]},
+  #                           "d":{diagnostics}, "l":[learned entries]}
+  # age and meter scaler are null until the entry was in a good telegram
   def send_status()
     import json
     import lp_uart_sml
     var sml = lp_uart_sml.lp_uart_sml
     var v = {}
-    var age = sml.frame_age()
     for e:sml.get_table()
-      v[e["obis"]] = [sml.get_obis_value(e["index"]), age]
+      var i = e["index"]
+      var age = sml.entry_age(i)
+      v[e["obis"]] = [sml.get_obis_value(i), age, age != nil ? sml.meter_scaler(i) : nil]
     end
     webserver.content_open(200, "application/json")
-    webserver.content_send(json.dump({"v": v, "d": sml.diagnostics()}))
+    webserver.content_send(json.dump({"v": v, "d": sml.diagnostics(), "l": sml.get_learned()}))
     webserver.content_close()
   end
 
