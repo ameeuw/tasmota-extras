@@ -122,9 +122,45 @@ in batches of ≤900 B and advances the read index. Without MQTT the batches go 
  {"seq":1,"ts":1765659900,"src":"lp","fl":2,"Import":{"v":523767.70,"d":0.00},"Export":{"v":95323.64,"d":0.00},"Power":null}]}}
 ```
 
-`ts` is the interval end (UTC; `null` without NTP, then `t` carries the raw time), `v` the counter value and `d`
+`ts` is the interval end (UTC; `null` without NTP, then `t` carries the raw time; counters are the values of the
+interval's last telegram), `v` the counter value and `d`
 the consumption in the interval (`null` when the record before is gone), `left` the records still unread after
 this batch, `ov` the overflow counter.
+
+### LoRaWAN uplinks
+
+`lp_uart_sml_lora.be` (compiled on demand) turns the records into compact uplinks: **hourly aggregates** (default)
+or a **daily summary**, split so every payload fits a maximum size, e.g. 51 B (EU868 DR0–2, SF12–10) or 222 B
+(DR5, SF7). The C6 has no LoRa radio, so `sml_lora [hour|day] [max]` only returns the payloads (hex) for the unread
+records; a board with a radio would send them (e.g. with Tasmota's `LoRaWanSend`) and then `sml_hist_drain`.
+Only complete periods (UTC hours/days) are encoded. The TTN v3 formatter is `lora/ttn_decoder.js`.
+
+Format version 1 (all multi-byte fields big endian, varints LEB128):
+
+| bytes | |
+|---|---|
+| 1 | version `0x01` |
+| 1 | flags: bits 0–1 period (1 = hour, 2 = day), bit 2 absolute counter values present, bit 3 last period incomplete |
+| 4 | start of the first period, UTC seconds |
+| 1 | number of columns |
+| 2 or 5 per column | OBIS id (1 = 1.8.0, 2 = 2.8.0, 3 = 16.7.0, 4/5 = 1.8.1/2, 6/7 = 2.8.1/2, 8 = 15.7.0, 9–11 = 36/56/76.7.0, 12–14 = 32/52/72.7.0, 15–17 = 31/51/71.7.0, 18 = 14.7.0, 19/20 = 3.8.0/4.8.0; 0 = followed by C, D, E), then bit 7 profile, bits 0–3 scaler + 8 |
+| varint per counter (if bit 2) | value + 1 at the end of the first period (0 = unknown) |
+| per period, per column | counter: zigzag(consumption) + 1 (0 = unknown); profile: zigzag(mean) + 1 (0 = no data), mean − min, max − mean |
+
+Periods follow each other without gaps until the end of the payload. Counters are sent in Wh/varh (the column's
+scaler if it is ≥ 0); the consumption is the difference of the rounded meter values, so the hours add up exactly.
+Profiles keep the row's scaler. Absolute values go into the first uplink of a batch (`abs` option: `first`, `all`,
+`none`). For the AS2020 table (2 counters + power) an hour takes ~5 B: 22 hours fit 4 uplinks of ≤51 B
+(23 B header with absolute values) or one of 126 B; a daily summary is 25 B.
+
+Decoded (TTN):
+
+```json
+{"version":1,"period_s":3600,"t0":"2025-12-12T00:00:00.000Z","partial":false,
+ "columns":[{"obis":"1.8.0","kind":"counter","scaler":0},{"obis":"2.8.0","kind":"counter","scaler":0},{"obis":"16.7.0","kind":"profile","scaler":0}],
+ "periods":[{"start":"2025-12-12T00:00:00.000Z","end":"2025-12-12T01:00:00.000Z",
+   "1.8.0":{"d":36,"v":523804},"2.8.0":{"d":0,"v":95324},"16.7.0":{"mean":36,"min":20,"max":56}}, ...]}
+```
 
 ## Web UI: `/lp_uart_sml` (Configuration -> LP UART SML)
 
@@ -167,6 +203,7 @@ unit and the OBIS code as tooltip.
 | `sml_hist` | history status; `sml_hist {"interval":900,"wake":80}` sets and saves interval (s) and wake threshold (%) |
 | `sml_hist_read [n]` | the next `n` (10) unread records as JSON, without draining |
 | `sml_hist_drain [n]` | publish (MQTT) or print the unread records and advance the read index |
+| `sml_lora [hour\|day] [max]` | LoRaWAN payloads (hex) for the unread records (not drained) |
 | `sml_test_send [ehz\|as2020\|crc\|junk]` | demo: send a test telegram on GPIO7 |
 | `get_obis_values`, `get_obis_configs`, `get_obis_config <i>`, `get_obis_value <i>` | table/values (`get_obis_values`: exact value, raw, meter scaler) |
 | `set_obis_config <i>,<obis>,<unit>,<scaler>` | set entry `i` (0..9) in LP RAM only (not saved) |
@@ -188,6 +225,10 @@ Measured high-water mark: 272 B.
   It needs a native Berry (`BERRY=…/lib/libesp32/berry/berry`, `make` in Tasmota's Berry dir).
 - `test/berry/test_hist.be` (run by `run_berry_test.sh`): ring start/restart on table, mode and interval changes, and a drain
   of a ring written by the real `main.c` (`run_host_test.sh -d ring.bin`): deltas, mean/min/max, timestamps, JSON, chunking.
+- `test/berry/test_lora.be` + `test/lora_roundtrip.js` (run by `run_berry_test.sh`, needs `node`): the Berry encoder
+  encodes 22 h of records written by `main.c` (`run_host_test.sh -D day.bin`: a telegram a minute, a 2 h gap) hourly
+  and daily at 51 and 222 B; the TTN decoder decodes them and every period is compared with aggregates computed
+  independently from the drained JSON.
 - `test/make_as2020_dummy.py capture.hex…` makes such test telegrams from real captures without the meter's identity.
 
 ## Build

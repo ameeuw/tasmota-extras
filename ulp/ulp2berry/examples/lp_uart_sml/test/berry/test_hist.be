@@ -61,10 +61,11 @@ def v(k, c) return recs[k]["v"][c] end
 check(v(0, 0)[0] == "523767.70" && v(0, 0)[1] == "0.01", "rec0 Import 523767.70 (+0.01 from the base)")
 check(v(0, 1)[0] == "95323.64" && v(0, 1)[1] == "0.00", "rec0 Export unchanged")
 check(v(0, 2)[0] == "22" && v(0, 2)[1] == "22" && v(0, 2)[2] == "23", "rec0 Power mean/min/max 22/22/23 W")
-check(recs[0]["src"] == "sec" && recs[0]["ts"] == utc - (meta["now"] - 1099), f"rec0 ts from secIndex: {recs[0]['ts']} vs {utc - (meta['now'] - 1099)}")
+# the intervals are on the UTC grid (utc % 100 == 0): the last telegram's time rounds up to the interval end
+check(recs[0]["src"] == "sec" && recs[0]["ts"] == utc - 200, f"rec0 ts from secIndex (telegram at {utc - (meta['now'] - 1099)}), on the grid: {recs[0]['ts']}")
 check(recs[0]["fl"] == 0x11, "rec0 flags first + secIndex")
 check(recs[1]["src"] == "lp" && recs[1]["ts"] == utc - 100 && v(1, 2) == nil && v(1, 0)[1] == "0.00", "rec1: no telegram, LP time, power null")
-check(v(2, 0)[0] == "523767.69" && v(2, 0)[1] == "-0.01" && recs[2]["ts"] == utc - 50 && recs[2]["src"] == "sec", "rec2 Import back to .69 (delta -0.01)")
+check(v(2, 0)[0] == "523767.69" && v(2, 0)[1] == "-0.01" && recs[2]["ts"] == utc && recs[2]["src"] == "sec", "rec2 Import back to .69 (delta -0.01)")
 var msgs = sml.hist_json(r, 900)
 var j = json.load(msgs[0])
 check(size(msgs) == 1 && j["SML_HIST"]["from"] == 0 && j["SML_HIST"]["to"] == 2 && size(j["SML_HIST"]["rec"]) == 3, "one JSON batch")

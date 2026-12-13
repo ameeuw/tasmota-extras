@@ -974,38 +974,62 @@ class lp_uart_sml_class : ulp2berry.ulp2berry_class
       return b
     end
 
-    # Time context for the timestamps of this drain
+    # Time context for the timestamps of this drain. "grid": the intervals end
+    # on UTC multiples of the interval (the ring started with NTP): the next
+    # interval end is within 5 % of one
     def ts_ctx()
       var utc = tasmota.rtc()["utc"]
-      return {"utc": utc > 1600000000 ? utc : nil, "now": self.lt_now(), "rate": self.lt_per_s(),
+      var c = {"utc": utc > 1600000000 ? utc : nil, "now": self.lt_now(), "rate": self.lt_per_s(),
               "sec_ok": (self.get_int(self.SEC_FLAGS_ADDR) & 2) != 0, "sec": self.get_int(self.SEC_INDEX_ADDR),
               "sec_lt": self.get_int(self.SEC_LT_ADDR), "next": self.hget(self.H_NEXT),
-              "iv_lt": self.hget(self.H_IV_LT), "iv": self.hget(self.H_IV_S), "w": self.hget(self.H_WRITE)}
+              "iv_lt": self.hget(self.H_IV_LT), "iv": self.hget(self.H_IV_S), "w": self.hget(self.H_WRITE), "grid": false}
+      if c["utc"] != nil && c["iv"] > 0
+        var nx = utc + int((c["next"] - c["now"]) / c["rate"] + 0.5)
+        var m = nx % c["iv"]
+        if m > c["iv"] / 2 m -= c["iv"] end
+        c["grid"] = (m < 0 ? -m : m) * 20 <= c["iv"]
+      end
+      return c
     end
 
-    # UTC of a record and how it was found: [ts, "sec"|"lp"|"est"], ts nil without NTP.
-    # sec: the record's secIndex, mapped through the last secIndex and its LP time;
-    # lp: the record's LP time; est: from the schedule (secIndex implausible,
-    # e.g. another meter's)
+    # UTC of a record's interval end and how it was found: [ts, "sec"|"lp"|"est"],
+    # ts nil without NTP. sec: the secIndex of the interval's last telegram,
+    # mapped through the last secIndex and its LP time; lp: the LP time at the
+    # interval end; est: from the schedule (secIndex implausible, e.g. another
+    # meter's). On the UTC grid, sec rounds up and lp/est to the nearest end.
     static def rec_ts(c, seq, fl, t)
       if c["utc"] == nil return [nil, (fl & 1) ? "sec" : "lp"] end
       var utc = c["utc"]
       var rate = c["rate"]
+      var iv = c["iv"]
+      var ts = nil
+      var src = "lp"
       if fl & 1
         if c["sec_ok"]
-          var ts = utc - int((c["now"] - c["sec_lt"]) / rate + 0.5) - (c["sec"] - t)
-          var oldest = utc - (c["w"] - seq + 2) * c["iv"] * 2 - 60
-          if ts <= utc + 5 && ts >= oldest return [ts, "sec"] end
+          ts = utc - int((c["now"] - c["sec_lt"]) / rate + 0.5) - (c["sec"] - t)
+          var oldest = utc - (c["w"] - seq + 2) * iv * 2 - 60
+          if ts > utc + 5 || ts < oldest ts = nil end
+          if ts != nil && c["grid"] ts = ((ts + iv - 1) / iv) * iv end
+          src = "sec"
         end
-        var end_lt = c["next"] - (c["w"] - seq) * c["iv_lt"]
-        return [utc - int((c["now"] - end_lt) / rate + 0.5), "est"]
+        if ts == nil
+          var end_lt = c["next"] - (c["w"] - seq) * c["iv_lt"]
+          ts = utc - int((c["now"] - end_lt) / rate + 0.5)
+          src = "est"
+        else
+          return [ts, src]
+        end
+      else
+        ts = utc - int((c["now"] - t) / rate + 0.5)
       end
-      return [utc - int((c["now"] - t) / rate + 0.5), "lp"]
+      if c["grid"] ts = ((ts + iv / 2) / iv) * iv end
+      return [ts, src]
     end
 
     # Decode up to max_n unread records (oldest first) without advancing.
     # Each: {"seq","fl","t","ts","src","v":[per column: counter [abs str|nil, delta str|nil],
-    # profile [mean, min, max] strs|nil]}
+    # profile [mean, min, max] strs|nil], "x": raw per column (counter: int32 delta to the
+    # base, profile: [mean, min, max])}; "ref": x of the record before the first (nil if gone)
     def hist_read(max_n)
       var out = {"recs": [], "cols": [], "left": 0, "next": nil}
       if !self.lp_running || self.hget(self.H_MAGIC) != self.HIST_MAGIC return out end
@@ -1040,6 +1064,7 @@ class lp_uart_sml_class : ulp2berry.ulp2berry_class
         var r = self.decode_rec(data, oldest - 1, slots, rb, cols)
         if r != nil prev = r[1] end
       end
+      out["ref"] = prev
       for s:oldest..oldest+n-1
         var r = (s > w2 - slots) ? self.decode_rec(data, s, slots, rb, cols) : nil
         if r == nil
@@ -1066,7 +1091,7 @@ class lp_uart_sml_class : ulp2berry.ulp2berry_class
           end
         end
         var ts = self.rec_ts(c, s, r[0][0], r[0][1])
-        out["recs"].push({"seq": s, "fl": r[0][0], "t": r[0][1], "ts": ts[0], "src": ts[1], "v": vals})
+        out["recs"].push({"seq": s, "fl": r[0][0], "t": r[0][1], "ts": ts[0], "src": ts[1], "v": vals, "x": r[1]})
         prev = r[1]
       end
       return out
@@ -1541,6 +1566,27 @@ if tasmota
     for m:r["json"] recs.push(m) end
     return '{"sml_hist_drain":{"records":' + str(r["records"]) + ',"published":' + (r["published"] ? "true" : "false") +
            ',"messages":' + str(r["messages"]) + ',"left":' + str(r["left"]) + '},"batches":[' + recs.concat(",") + ']}'
+  end))
+
+  # sml_lora [hour|day] [max bytes] -> LoRaWAN payloads (hex) for the unread
+  # records, not drained (lp_uart_sml_lora.be, compiled on demand)
+  tasmota.add_cmd('sml_lora', lp_uart_sml_cmd_wrap(def (payload, payload_json)
+    import string
+    var sml = lp_uart_sml.lp_uart_sml
+    var a = string.split(string.tolower(string.tr(payload, ",", " ")), " ")
+    var opts = {"period": 3600, "max": 51}
+    for x:a
+      if x == "day" opts["period"] = 86400
+      elif x == "hour" opts["period"] = 3600
+      elif size(x) && int(x) > 0 opts["max"] = int(x)
+      end
+    end
+    var L = compile((size(tasmota.wd) ? tasmota.wd : "/") + "lp_uart_sml_lora.be", "file")()
+    var e = L.encode(sml.hist_read(nil), opts)
+    var hx = []
+    for p:e["payloads"] hx.push('"' + p.tohex() + '"') end
+    return '{"sml_lora":{"period":' + str(opts["period"]) + ',"max":' + str(opts["max"]) + ',"periods":' + str(e["periods"]) +
+           ',"err":' + (e["err"] == nil ? "null" : '"' + e["err"] + '"') + ',"payloads":[' + hx.concat(",") + ']}}'
   end))
 
   # sml_learn -> codes seen in telegrams that aren't in the table

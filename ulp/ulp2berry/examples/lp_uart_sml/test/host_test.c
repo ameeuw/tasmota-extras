@@ -392,13 +392,20 @@ static uint16_t x25(const uint8_t *b, int from, int to)
     return crc ^ 0xffff;
 }
 
-/* the AS2020-like telegram with another secIndex (offsets as in
- * lp_uart_sml.be as2020_telegram), CRCs recomputed */
-static Telegram as2020_at(const Telegram *t, uint32_t sec)
+/* the AS2020-like telegram with another secIndex and, if imp >= 0, import
+ * (0.01 Wh) and power (0.1 W) (offsets as in lp_uart_sml.be
+ * as2020_telegram), CRCs recomputed */
+static Telegram as2020_mk(const Telegram *t, uint32_t sec, int64_t imp, int pw)
 {
     Telegram o = *t;
     for (int k = 0; k < 4; k++)
         o.b[58 + k] = o.b[112 + k] = (uint8_t)(sec >> (24 - 8 * k));
+    if (imp >= 0)
+    {
+        for (int k = 0; k < 4; k++)
+            o.b[176 + k] = (uint8_t)(imp >> (24 - 8 * k));
+        o.b[215] = (uint8_t)(pw >> 8), o.b[216] = (uint8_t)pw;
+    }
     uint16_t c = x25(o.b, 8, 63);
     o.b[65] = c & 0xff, o.b[66] = c >> 8;
     c = x25(o.b, 68, 219);
@@ -432,7 +439,7 @@ static void dump_scenario(const char *path)
     at(1100);
     at(1200);
     at(1250);
-    Telegram a1b = as2020_at(a1, 40513044 + (1250 - 1099));
+    Telegram a1b = as2020_mk(a1, 40513044 + (1250 - 1099), -1, 0);
     uint32_t fc = sml_frame_count;
     feed(&a1b);
     CHECK(sml_frame_count == fc + 1 && sml_sec_index == 40513195, "patched telegram (CRCs)");
@@ -450,13 +457,56 @@ static void dump_scenario(const char *path)
     fclose(f);
 }
 
+/* A day for the LoRaWAN round-trip test (test/berry/test_lora.be): 1 LP
+ * unit = 1 s, 15 min interval, an AS2020 telegram every 60 s with power
+ * 20..56 W (integrated into 1.8.0), 22 h, no telegrams from 6:00 to 8:00. */
+static void dump_day(const char *path)
+{
+    const Telegram *a1 = find("as2020-dummy-1.hex");
+    memset(obis_hist_mode, 0, sizeof obis_hist_mode);
+    hist.interval_lt = 900;
+    hist.interval_s = 900;
+    hist.wake_at = 0;
+    hist.first_end_lt = 100000 + 900;
+    hist.cmd = HCMD_START;
+    at(100000);
+    int64_t imp = 52376769;
+    int64_t rem = 0; /* 0.1 W*s not yet in imp */
+    for (uint32_t t = 100030; t < 100000 + 22 * 3600; t += 60)
+    {
+        int pw = 200 + (int)((t / 60) % 37) * 10;
+        rem += (int64_t)pw * 60;
+        imp += rem / 360;          /* 0.01 Wh = 3.6 Ws = 36 (0.1 W*s) */
+        rem %= 360;
+        uint32_t h = (t - 100000) / 3600;
+        at(t);
+        if (h >= 6 && h < 8)
+            continue;
+        Telegram x = as2020_mk(a1, 40000000 + t, imp, pw);
+        feed(&x);
+    }
+    at(100000 + 22 * 3600 + 1);
+    printf("day: %u records, overflows %u\n", hist.write_seq, hist.overflows);
+    FILE *f = fopen(path, "wb");
+    fwrite(&hist, sizeof hist, 1, f);
+    fclose(f);
+    char jp[1024];
+    snprintf(jp, sizeof jp, "%s.json", path);
+    f = fopen(jp, "w");
+    fprintf(f, "{\"sec\":%u,\"sec_lt\":%u,\"sec_flags\":%u,\"now\":%u,\"words\":%zu}\n", sml_sec_index, sml_sec_lt,
+            sml_sec_flags, hist.now_lt, sizeof hist / 4);
+    fclose(f);
+}
+
 int main(int argc, char **argv)
 {
-    const char *dump = NULL;
+    const char *dump = NULL, *day = NULL;
     for (int i = 1; i < argc; i++)
     {
         if (!strcmp(argv[i], "-d") && i + 1 < argc)
             dump = argv[++i];
+        else if (!strcmp(argv[i], "-D") && i + 1 < argc)
+            day = argv[++i];
         else
             load_arg(argv[i]);
     }
@@ -467,6 +517,8 @@ int main(int argc, char **argv)
     test_history();
     if (dump)
         dump_scenario(dump);
+    if (day)
+        dump_day(day);
     printf(failures ? "%d FAILED\n" : "all passed\n", failures);
     return failures ? 1 : 0;
 }
