@@ -51,7 +51,7 @@ void Serial_println(const char *str);
 #define MAX_TREE_SIZE 10
 
 static sml_states_t currentState = SML_START;
-static char nodes[MAX_TREE_SIZE];
+static char nodes[MAX_TREE_SIZE + 1]; /* indexed 0..MAX_TREE_SIZE */
 static unsigned char currentLevel = 0;
 static unsigned short crc = 0xFFFF;
 static signed char sc;
@@ -401,7 +401,7 @@ int64_t smlOBISByUnit(signed char *scaler, sml_units_t unit)
   unsigned char i = 0, pos = 0, size = 0, y = 0, skip = 0;
   sml_states_t type;
   int64_t val = -1; /* unknown or error */
-  while (i < listPos)
+  while (i + 2 <= listPos)
   {
     pos++;
     size = (int)listBuffer[i++];
@@ -412,12 +412,25 @@ int64_t smlOBISByUnit(signed char *scaler, sml_units_t unit)
       skip = size;
       while (skip > 0)
       {
+        if (i + 2 > listPos)
+          return -1;
         size = (int)listBuffer[i++];
         type = (sml_states_t)listBuffer[i++];
+        if (i + size > listPos)
+          return -1;
         i += size;
         skip--;
       }
       size = 0;
+    }
+    if (i + size > listPos)
+    {
+      /* entry claims more bytes than were buffered */
+      return -1;
+    }
+    if (pos >= 4 && pos <= 6 && i >= listPos)
+    {
+      return -1;
     }
     if (pos == 4 && listBuffer[i] != unit)
     {
