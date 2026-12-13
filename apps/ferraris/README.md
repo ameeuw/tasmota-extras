@@ -26,7 +26,7 @@ commands), and it does not run on firmware built with the Berry `cam` module.
 ## Firmware requirements
 
 An ESP32-S3 with **PSRAM** (decoding a 640x480 frame to RGB888 needs about 900 KB). Tested on Tasmota
-15.5 (fork `ameeuw/Tasmota` branch `feat/tflite-psram-malloc`) with an environment like this:
+15.5.0.2 (fork `ameeuw/Tasmota` branch `vision-cam` @ `95098d0`) with an environment like this:
 
 ```ini
 [env:tasmota32s3-qio_opi-vision-cam]
@@ -41,6 +41,9 @@ build_flags      = ${env:tasmota32_base.build_flags}
 lib_extra_dirs   = lib/libesp32, lib/libesp32_div, lib/lib_basic, lib/lib_ssl, lib/lib_rf,
                    lib/lib_i2c, lib/lib_div, lib/libesp32_ml
 ```
+
+**Required fixes:** the ESP-NN softmax fix (see [below](#required-firmware-fix-esp-nn-softmax-first-inference-crash)),
+and on the S3 this build fix.
 
 **S3 build fix (upstream bug):** `xdrv_52_3_berry_webcam.ino` calls `WcSetup(WcBerry.mode)`, which is
 ambiguous on the S3 because the ESP32-P4 CSI driver's `WcSetup(bool)` prototype is generated there too.
@@ -178,23 +181,25 @@ Model facts:
 
 The app uses a TFL arena of 200000 bytes. Do not shrink it: with 64000 the first inference crashed.
 
-## Known issue: crash at the first inference (under investigation)
+## Required firmware fix: ESP-NN softmax (first-inference crash)
 
-The device has crashed intermittently on the **first** inference after a cold boot, with Exception 28
-in `MicroContext::GetScratchBuffer` <- esp_nn `softmax.cc` <- `TFL_task_loop`. This happened once with
-the 200000 arena, on a test read started right after a `/fer_snap`. The cause is not known yet.
-Suspects:
-- the TFL task stack size (8000);
-- unsynchronised state shared between the TFL task and Berry.
+Without this fix the device crashes intermittently at the **first** inference after boot, with
+Exception 28 / LoadProhibited in `MicroContext::GetScratchBuffer` <- esp_nn `softmax.cc` <-
+`TFL_task_loop`.
 
-Mitigations already in `ferraris.be` (not yet proven to fix it):
+Cause: in `lib/libesp32_ml/tf_lite_esp32/.../kernels/esp_nn/softmax.cc`, Prepare never sets
+`buffer_idx` when the scratch size is 0 (the ANSI ESP-NN build always has 0). Eval then calls
+`GetScratchBuffer()` with whatever was left in the uninitialised PSRAM arena.
+
+Fix: fork `ameeuw/Tasmota` branch `vision-cam`, commit `53989ec`; upstream PR branch
+`fix/tflite-esp-nn-softmax-init`. Build with that commit, or with a Tasmota release that contains it.
+The tested image (`vision-cam` @ `95098d0`, 15.5.0.2) completed 18 reads in a row without a crash.
+
+`ferraris.be` also takes some defensive measures:
 - the model is loaded once, 8 s after boot, before the camera is used (`TFL_BOOT_MS`);
 - the first `TFL.input` waits at least 2 s after `TFL.load` (`TFL_SETTLE_MS`);
-- `TFL.begin` is never called again in the same Berry VM;
-- the TFL task's stack high-water mark is reported as `tfl_stack` in the result.
-
-This is still being investigated on the firmware side, and the app may change once the cause is
-known.
+- `TFL.begin` is never called twice in one Berry VM;
+- the result reports the TFL task's stack high-water mark as `tfl_stack`.
 
 ## Packing
 
