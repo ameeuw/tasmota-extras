@@ -15,7 +15,7 @@
 #
 # The archive is rebuilt from scratch (zip would otherwise update an existing archive and
 # keep stale entries) with the entries in sorted order, without extra fields (-X), and with
-# every file's timestamp set to the last commit that touched the folder, so the same
+# every file's timestamp set to the last commit that touched one of the packed files, so the same
 # sources give a byte-identical .tapp.
 
 set -eu
@@ -47,8 +47,9 @@ for app in $apps; do
         fi
     done
 
-    # reproducible timestamp: last commit touching the folder (fallback: fixed date)
-    stamp=$(TZ=UTC git log -1 --format=%cd --date=format-local:%Y%m%d%H%M.%S -- "$app" 2>/dev/null || true)
+    # reproducible timestamp: last commit touching one of the packed files (fallback: fixed date)
+    stamp=$(TZ=UTC git log -1 --format=%cd --date=format-local:%Y%m%d%H%M.%S -- \
+        $(for f in $files; do echo "$app/$f"; done) 2>/dev/null || true)
     [ -n "$stamp" ] || stamp=202001010000.00
 
     tmp=$(mktemp -d)
