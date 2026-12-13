@@ -61,6 +61,7 @@ Notes on this build:
 ## Install
 
 1. Upload `dig-class11_2000_s2_q.tflite` to the file system root (Consoles -> Manage File system).
+   The app loads the model once per boot (8 s after start), so restart after uploading it.
 2. Upload `ferraris.tapp` to the root (`/ferraris.tapp`) or to `/.extensions/`. Tasmota runs every
    `*.tapp` in `/.extensions/` and `/` at boot, before `/autoexec.be`.
 3. Make sure no `/autoexec.be` still loads an older copy of `ferraris.be` (a second copy is detected
@@ -186,8 +187,14 @@ Suspects:
 - the TFL task stack size (8000);
 - unsynchronised state shared between the TFL task and Berry.
 
-A possible workaround is to wait 1-2 s between `TFL.load` and the first `TFL.input`. This is being
-investigated on the firmware side; the app may change once the cause is known.
+Mitigations already in `ferraris.be` (not yet proven to fix it):
+- the model is loaded once, 8 s after boot, before the camera is used (`TFL_BOOT_MS`);
+- the first `TFL.input` waits at least 2 s after `TFL.load` (`TFL_SETTLE_MS`);
+- `TFL.begin` is never called again in the same Berry VM;
+- the TFL task's stack high-water mark is reported as `tfl_stack` in the result.
+
+This is still being investigated on the firmware side, and the app may change once the cause is
+known.
 
 ## Packing
 
