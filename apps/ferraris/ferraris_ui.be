@@ -1,17 +1,18 @@
 # ferraris_ui.be -- web configuration UI for ferraris.be (Tasmota web server, Berry)
 #
 # Main menu button "Ferraris meter" -> /ferraris. The page itself (HTML+CSS+JS, no CDN) is
-# streamed in 1 KB chunks from the file ferraris_ui.html, so no big string is held in RAM.
+# streamed in 1 KB chunks from ferraris_ui.html (next to this file, i.e. inside ferraris.tapp
+# when packed), so no big string is held in RAM.
 #
 # Routes (all answer JSON unless noted):
 #   GET  /ferraris            the page
-#   GET  /fer_cfg[?reload=1]  current config (reload=1 re-reads ferraris.json = Revert)
+#   GET  /fer_cfg[?reload=1]  current config (reload=1 re-reads /ferraris.json = Revert)
 #   GET  /fer_snap?mode=N     fresh JPEG (image/jpeg) at framesize N (default: configured)
 #   POST /fer_test  j=<json>  start an async test read with unsaved settings:
 #                             {"rois":[[x,y,w,h]..],"rows":[..],"mode":10,"frames":1,"bgr":false,"thr":0.6}
 #   GET  /fer_st              progress / result: {"busy","i","n","el","seq","err","heap","test","last"}
 #   GET  /fer_crops.bmp       20x32 crops the model saw in the last test read (image/bmp)
-#   POST /fer_save  j=<json>  write config (rois, rows, names, mode, frames, bgr, thr, auto)
+#   POST /fer_save  j=<json>  write /ferraris.json (rois, rows, names, mode, frames, bgr, thr, auto)
 
 import webserver
 import json
@@ -58,8 +59,9 @@ class FerrarisUI
     webserver.content_start("Ferraris meter")
     webserver.content_send_style()
     var fh
+    var fn = self.f.file(self.PAGE)
     try
-      fh = open(self.PAGE, "r")
+      fh = open(fn, "r")
       while true
         var s = fh.read(1024)
         if size(s) == 0 break end
@@ -68,7 +70,7 @@ class FerrarisUI
       fh.close()
     except .. as e, m
       if fh != nil fh.close() end
-      webserver.content_send("<p>Missing " + self.PAGE + ": " + webserver.html_escape(str(m)) + "</p>")
+      webserver.content_send("<p>Missing " + webserver.html_escape(fn) + ": " + webserver.html_escape(str(m)) + "</p>")
     end
     webserver.content_button(webserver.BUTTON_MAIN)
     webserver.content_stop()
@@ -76,7 +78,7 @@ class FerrarisUI
 
   def cfg_json()
     var c = self.f.cfg
-    return json.dump({"cfg": c, "auto_s": self.f.auto_s, "busy": self.f.busy})
+    return json.dump({"cfg": c, "src": self.f.cfg_src, "auto_s": self.f.auto_s, "busy": self.f.busy})
   end
 
   def h_cfg()

@@ -1,0 +1,200 @@
+# Ferraris meter reader (`ferraris.tapp`)
+
+Reads the counter drums of a Ferraris (rotating disc) electricity meter with an ESP32-S3 camera
+board running Tasmota. It takes a camera frame, cuts out one 20x32 window per digit (ROI), and
+classifies each window with a small TFLite CNN (`dig-class11`: digits 0-9 plus "not a digit").
+A web page on the device takes a picture, lets you draw the ROIs, runs test reads, and saves the config.
+
+This replaces the earlier `pq_vision` code (`pq_vision.be`, `pq_vision_ui.be`,
+`pq_vision_calibrator.be`, `pq_vision_rois.json`, and `snippets/pq_vision.be` on the `pq_vision`
+branch). That code was built on the legacy webcam driver (`wcgetframe` / `wcconvertframe`, `Wc*`
+commands), and it does not run on firmware built with the Berry `cam` module.
+
+## Files
+
+| file | in .tapp | purpose |
+|---|---|---|
+| `autoexec.be` | yes | entry point; loads `ferraris.be` from the archive (or from `/` when installed as loose files) |
+| `ferraris.be` | yes | the app: camera, crops, TFL inference, commands, MQTT result |
+| `ferraris_ui.be` | yes | web UI driver and routes (`/ferraris`, `/fer_*`) |
+| `ferraris_ui.html` | yes | the page (inline CSS/JS, no CDN), streamed from the archive in 1 KB chunks |
+| `ferraris_default.json` | yes | bundled default config; **the ROIs are for one specific meter/camera mounting** and only an example |
+| `manifest.json` | yes | name/version for Tasmota's Extension Manager |
+| `tools/rgb2png.py`, `tools/draw_rois.py` | no | desktop helpers to inspect `FerrarisSnap` output (need Pillow) |
+| model `dig-class11_2000_s2_q.tflite` | **no** | must be uploaded separately, see [Model](#model) |
+
+## Firmware requirements
+
+An ESP32-S3 with **PSRAM** (decoding a 640x480 frame to RGB888 needs about 900 KB). Tested on Tasmota
+15.5 (fork `ameeuw/Tasmota` branch `feat/tflite-psram-malloc`) with an environment like this:
+
+```ini
+[env:tasmota32s3-qio_opi-vision-cam]
+extends          = env:tasmota32_base
+board            = esp32s3-qio_opi
+build_flags      = ${env:tasmota32_base.build_flags}
+                   -DUSE_WEBCAM
+                   -DUSE_BERRY_CAM          ; Berry `cam` module (implies the setup-only webcam driver)
+                   -DUSE_BERRY_IMAGE        ; Berry `img` class (JPEG -> RGB888, get_buffer crops)
+                   -DUSE_BERRY_TF_LITE      ; Berry `TFL` module
+                   -DESP_NN                 ; optimised kernels
+lib_extra_dirs   = lib/libesp32, lib/libesp32_div, lib/lib_basic, lib/lib_ssl, lib/lib_rf,
+                   lib/lib_i2c, lib/lib_div, lib/libesp32_ml
+```
+
+**S3 build fix (upstream bug):** `xdrv_52_3_berry_webcam.ino` calls `WcSetup(WcBerry.mode)`, which is
+ambiguous on the S3 because the ESP32-P4 CSI driver's `WcSetup(bool)` prototype is generated there too.
+Cast the argument:
+
+```diff
+-    int result = WcSetup(WcBerry.mode);
++    int result = WcSetup((int32_t)WcBerry.mode);
+```
+
+Notes on this build:
+- With the Berry `cam` module the legacy webcam interface is compiled out: no `Wc*` commands, no
+  stream/`/snapshot.jpg`, and the camera stays off until the app calls `cam.setup()`. Sensor settings
+  stored earlier with `Wc*` commands (exposure etc.) still apply, but they cannot be changed from this
+  build.
+- `cam.setup()` returns its argument, not the result; the app checks `cam.info()["width"]` instead.
+
+## Install
+
+1. Upload `dig-class11_2000_s2_q.tflite` to the file system root (Consoles -> Manage File system).
+2. Upload `ferraris.tapp` to the root (`/ferraris.tapp`) or to `/.extensions/`. Tasmota runs every
+   `*.tapp` in `/.extensions/` and `/` at boot, before `/autoexec.be`.
+3. Make sure no `/autoexec.be` still loads an older copy of `ferraris.be` (a second copy is detected
+   and skipped, but an old loose version without that check would register everything twice).
+4. `Restart 1`. The main menu now has a **Ferraris meter** button.
+
+The app also runs as loose files: copy `autoexec.be`, `ferraris.be`, `ferraris_ui.be`,
+`ferraris_ui.html` (and optionally `ferraris_default.json`) to the root.
+
+Stopping it from the Extension Manager is not supported. The TFL task keeps a pointer into the
+model buffer, so restart the device instead. For the same reason, use `Restart 1` after changing
+`.be` files, not `BrRestart`.
+
+## Where files live
+
+`.tapp` archives are read-only (stored ZIP, opened as `/ferraris.tapp#<file>`; `tasmota.wd` holds
+`/ferraris.tapp#` only while a file is being loaded, so the app records it at load time).
+
+| what | path |
+|---|---|
+| live config (written by Save, `FerrarisRois`, `FerrarisSet`) | `/ferraris.json` (FS root) |
+| default config, used while `/ferraris.json` does not exist | `ferraris_default.json` inside the archive (loose: `/ferraris_default.json`); else built-in defaults |
+| model | `/<model>` on the FS root first, then inside the archive |
+| UI page | `ferraris_ui.html` inside the archive (loose: `/ferraris_ui.html`) |
+| `FerrarisSnap` output | `/ferraris_snap.jpg`, `/ferraris_crops.rgb` |
+
+To start over with the bundled defaults, delete `/ferraris.json` and restart.
+
+## Commands
+
+| command | effect |
+|---|---|
+| `FerrarisRead` | asynchronous read: capture, crop all ROIs, classify. The result is logged, published as `{"Ferraris":{...}}` on `stat/<topic>/FERRARIS`, and kept for `FerrarisLast` |
+| `FerrarisLast` | last result: `{"Ferraris":{"rows":["036249","20980N"],"raw":[...],"digits":[...],"conf":[%...],"unc":[...],"ms":...,"time":...}}` |
+| `FerrarisSnap` | writes `/ferraris_snap.jpg` (sensor JPEG) and `/ferraris_crops.rgb` (raw RGB888 mosaic of the exact model inputs, (n*20)x32) |
+| `FerrarisRois [json]` | show or replace the ROI list `[[x,y,w,h],...]` (saved) |
+| `FerrarisSet {"k":v,...}` | change `mode`, `frames`, `bgr`, `rows`, `names`, `thr`, `auto`, `model` (saved) |
+| `FerrarisAuto <s>` | read every s seconds, 0 = off (runtime only; the persistent interval is `auto`) |
+
+In the result:
+- `rows` uses the last good value for uncertain digits;
+- `raw` is what the model saw (`N` = not a digit);
+- `unc` lists the indices of uncertain digits (class N, or confidence below `thr`).
+
+If no good value is known yet, an uncertain digit shows as `?`, or as `N` for not-a-digit. Last-good
+values are kept in RAM only. They reset on reboot and when the ROIs change.
+
+A read takes about 1 s per digit (12 digits: about 13 s).
+
+To check the ROIs offline: `FerrarisSnap`, download the two files via `/ufsd?download=/...`, then
+`python tools/rgb2png.py ferraris_crops.rgb <n*20> 32 crops.png 4` and
+`python tools/draw_rois.py ferraris_snap.jpg rois.json out.png 2`
+(rois as `[{"x":..,"y":..,"w":..,"h":..}]`).
+
+## Web UI (`/ferraris`)
+
+- **Take picture**: a fresh JPEG at the selected frame size (not stored).
+- **ROI editor** on the picture:
+  - drag to move, use the yellow corner to resize, arrow keys move by 1 px (Shift: resize), Delete removes;
+  - Add, Delete and "Order by x";
+  - a table with the row (register), order and x/y/w/h of each box;
+  - an optional lock to the 20:32 aspect ratio.
+- **Test read**: runs the model with the boxes and settings on the page, without saving them. It shows
+  the assembled reading, and per digit the 20x32 crop the model saw, the value and the confidence
+  (green >= threshold, orange below it, red = not a digit). Test reads do not touch `FerrarisLast`,
+  the last-good values or MQTT.
+- **Settings**: confidence threshold, auto-read interval, frame size, frames to average, BGR, row names.
+- **Save** writes `/ferraris.json`. **Revert** re-reads it.
+
+Routes: `GET /ferraris`, `GET /fer_cfg[?reload=1]`, `GET /fer_snap?mode=N`, `POST /fer_test j=<json>`,
+`GET /fer_st`, `GET /fer_crops.bmp`, `POST /fer_save j=<json>`.
+
+## Config format (`ferraris.json`)
+
+```json
+{"mode":10, "frames":1, "bgr":false, "thr":0.6, "auto":0,
+ "rows":[6,6], "names":["I","II"],
+ "rois":[[155,172,24,38], ...],
+ "model":"dig-class11_2000_s2_q.tflite"}
+```
+
+| key | meaning |
+|---|---|
+| `mode` | esp32-camera frame size: 6 = 320x240, 8 = 400x296, 10 = 640x480, 11 = 800x600. ROIs are in pixels of this frame |
+| `rois` | `[x,y,w,h]` per digit, top-left corner and size. Keep `w:h` near 20:32 with a little margin around the glyph; the window is resized to 20x32 (nearest neighbour) |
+| `rows` | number of ROIs per counter row, in ROI order; must add up to the number of ROIs |
+| `names` | display names of the rows |
+| `thr` | confidence threshold 0..1 (default 0.6) |
+| `frames` | frames to average per read (1-5) |
+| `bgr` | swap the channel order fed to the model (the `img` decoder delivers R,G,B) |
+| `auto` | periodic read interval in s, first read 60 s after boot (0 = off) |
+| `model` | optional model file name |
+
+Any key that is missing takes its built-in default.
+
+## Model
+
+`dig-class11_2000_s2_q.tflite` (97,192 bytes, sha256
+`ea20b97730ed9c3c99e807e3efac995edd3735b7ff3bd4508a2187ee12797ab4`) is byte-identical to the file
+in [jomjol/neural-network-digital-counter-readout](https://github.com/jomjol/neural-network-digital-counter-readout)
+(the digit model of the AI-on-the-edge-device project):
+
+    https://raw.githubusercontent.com/jomjol/neural-network-digital-counter-readout/master/dig-class11_2000_s2_q.tflite
+
+That repository has **no licence file**, so the model is **not** included in this repo or in the
+`.tapp`. Download it yourself and upload it to the device. The app looks for it on the FS root first,
+then inside the archive, so a private build can bundle it by placing it in this folder before running
+`pack.sh`.
+
+Model facts:
+- input `[1,32,20,3]` float32 (NHWC): raw 0-255 RGB values, because the first layer is a BatchNorm;
+- output `[1,11]` float32 softmax (classes 0-9 and 10 = not a digit);
+- int8 weights (dynamic-range quantized).
+
+The app uses a TFL arena of 200000 bytes. Do not shrink it: with 64000 the first inference crashed.
+
+## Known issue: crash at the first inference (under investigation)
+
+The device has crashed intermittently on the **first** inference after a cold boot, with Exception 28
+in `MicroContext::GetScratchBuffer` <- esp_nn `softmax.cc` <- `TFL_task_loop`. This happened once with
+the 200000 arena, on a test read started right after a `/fer_snap`. The cause is not known yet.
+Suspects:
+- the TFL task stack size (8000);
+- unsynchronised state shared between the TFL task and Berry.
+
+A possible workaround is to wait 1-2 s between `TFL.load` and the first `TFL.input`. This is being
+investigated on the firmware side; the app may change once the cause is known.
+
+## Packing
+
+```sh
+cd apps && ./pack.sh ferraris      # -> apps/dist/ferraris.tapp
+```
+
+`pack.sh` writes a stored (uncompressed) ZIP with flat entry names, no extra fields, and reproducible
+timestamps. That is what Tasmota's read-only ZIP file system requires. `README.md` and `tools/` are
+left out of the archive.

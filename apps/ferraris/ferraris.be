@@ -6,9 +6,17 @@
 #   bytes -> float32 (raw 0..255)     dig-class11 is dynamic-range quantized: float32 in/out
 #   TFL.input / TFL.output            11 softmax outputs: digits 0..9 + 10 = "not a digit"
 #
-# Config file ferraris.json (created with defaults if missing):
+# Files (works both as loose files in / and packed as ferraris.tapp, see README.md):
+#   /ferraris.json                 live config, written by Save / FerrarisRois / FerrarisSet.
+#                                  Always on the FS root: a .tapp archive is read-only.
+#   <wd>ferraris_default.json      bundled default, used while /ferraris.json does not exist
+#   /dig-class11_2000_s2_q.tflite  model; looked up on the FS root first, then in <wd>
+#   <wd>ferraris_ui.be/.html       web UI
+#   <wd> = tasmota.wd at load time: "/ferraris.tapp#" inside the archive, "" for loose files
+#
+# Config format (ferraris.json):
 #   {"mode":10, "frames":1, "bgr":false, "rows":[6,6], "names":["I","II"], "thr":0.6, "auto":0,
-#    "rois":[[x,y,w,h], ...]}
+#    "rois":[[x,y,w,h], ...], "model":"dig-class11_2000_s2_q.tflite"}
 #   mode  = esp32-camera framesize (6 = 320x240, 8 = 400x296, 10 = 640x480, 11 = 800x600);
 #           ROIs are in that frame's pixels
 #   rows  = how many ROIs belong to each counter row (in ROI order, left to right)
@@ -16,6 +24,7 @@
 #   rois  = top-left x,y and size w,h of each digit window; w:h should be about 20:32
 #   thr   = confidence threshold 0..1: a digit below it (or "not a digit") is uncertain and the
 #           row keeps the last good value of that digit position (kept in RAM, reset on ROI change)
+#   model = model file name (optional; default above)
 #   auto  = periodic read interval in s, started 60 s after boot (0 = off; set from the web UI)
 #
 # Commands:
@@ -25,8 +34,8 @@
 #                           confidence and no good value yet, "N" = not a digit and none yet),
 #                           raw (as recognised), digits, conf (%), unc (indices of uncertain
 #                           digits), ms, time
-#   FerrarisSnap            write ferraris_snap.jpg (sensor JPEG) and ferraris_crops.rgb
-#                           (raw RGB888 mosaic of all model inputs, n*20 x 32) to the FS
+#   FerrarisSnap            write /ferraris_snap.jpg (sensor JPEG) and ferraris_crops.rgb
+#                           (raw RGB888 mosaic of all model inputs, n*20 x 32) to the FS root
 #   FerrarisRois [json]     show or replace the ROI list (saved to ferraris.json)
 #   FerrarisSet {"k":v}     change mode/frames/bgr/rows/names/thr/auto (saved)
 #   FerrarisAuto <sec>      periodic reading every <sec> seconds, 0 = off (runtime only)
@@ -39,15 +48,17 @@ import json
 import string
 
 class Ferraris
-  static MODEL = "dig-class11_2000_s2_q.tflite"
-  static CFG_FILE = "ferraris.json"
+  static MODEL = "dig-class11_2000_s2_q.tflite"     # default; override with "model" in the config
+  static CFG_FILE = "/ferraris.json"                  # writable copy, always on the FS root
+  static CFG_DEFAULT = "ferraris_default.json"        # read-only default next to this file (<wd>)
   static IN_W = 20
   static IN_H = 32
   static ARENA = 200000        # do not shrink: 64000 crashed in ESP-NN softmax scratch buffer (TFL "used_arena" 28 KB is misleading)
   static MODES = [6, 8, 10, 11]
   static TFL_BOOT_MS = 8000    # load the model this long after boot (before any camera use, no inference)
   static TFL_SETTLE_MS = 2000  # min. time between TFL.load and the first TFL.input
-  var cfg
+  var wd                  # "/ferraris.tapp#" when loaded from the archive, "" for loose files
+  var cfg, cfg_src        # cfg_src: file the config was read from (nil = built-in defaults)
   var cam_mode            # mode the camera was last set up with (nil = not yet)
   var frame               # img instance, reused
   var model, out, inbuf, tfl_ok
@@ -57,7 +68,8 @@ class Ferraris
   var test, test_crops, test_seq, err
   var tfl_begun, tfl_t, tfl_stack   # TFL.begin done (never again in this VM), load time, task stack high-water
 
-  def init()
+  def init(wd)
+    self.wd = (wd != nil) ? wd : ""
     self.load_cfg()
     self.frame = img()
     self.out = bytes(-44)
@@ -91,25 +103,61 @@ class Ferraris
             "thr": 0.6, "auto": 0, "rois": []}
   end
 
-  def load_cfg()
-    self.cfg = self.default_cfg()
+  # read a JSON config file, nil if missing or invalid
+  def read_json(fn)
+    import path
+    if !path.exists(fn) return nil end
+    var f
     try
-      var f = open(self.CFG_FILE, "r")
+      f = open(fn, "r")
       var c = json.load(f.read())
       f.close()
-      if isinstance(c, map)
-        for k : c.keys() self.cfg[k] = c[k] end
-      end
+      if isinstance(c, map) return c end
+      log("FER: " + fn + " is not a JSON object, ignored", 1)
     except .. as e, m
-      log("FER: no " + self.CFG_FILE + " (" + str(m) + "), using defaults", 2)
+      if f != nil f.close() end
+      log("FER: cannot read " + fn + " (" + str(m) + ")", 1)
     end
+    return nil
+  end
+
+  # config: built-in defaults, overlaid with /ferraris.json, or if that does not exist
+  # (first start) with the bundled <wd>ferraris_default.json
+  def load_cfg()
+    self.cfg = self.default_cfg()
+    self.cfg_src = nil
+    for fn : [self.CFG_FILE, self.file(self.CFG_DEFAULT)]
+      var c = self.read_json(fn)
+      if c != nil
+        for k : c.keys() self.cfg[k] = c[k] end
+        self.cfg_src = fn
+        break
+      end
+    end
+    log("FER: config from " + (self.cfg_src != nil ? self.cfg_src : "built-in defaults"), 2)
     self.good = []
+  end
+
+  # path of a file shipped with the app (inside the .tapp, or next to the loose files)
+  def file(name)
+    return (size(self.wd) > 0) ? self.wd + name : "/" + name
+  end
+
+  # model: an uploaded file on the FS root wins over one bundled in the archive
+  def model_path()
+    import path
+    var name = self.cfg.find("model", self.MODEL)
+    for fn : ["/" + name, self.file(name)]
+      if path.exists(fn) return fn end
+    end
+    return nil
   end
 
   def save_cfg()
     var f = open(self.CFG_FILE, "w")
     f.write(json.dump(self.cfg))
     f.close()
+    self.cfg_src = self.CFG_FILE
   end
 
   # validate a ROI list: returns list of [x,y,w,h] ints, or nil
@@ -255,9 +303,15 @@ class Ferraris
       log("FER: TFL buffer size mismatch", 1)
       return false
     end
-    var f = open(self.MODEL, "rb")
+    var fn = self.model_path()
+    if fn == nil
+      log("FER: model " + self.cfg.find("model", self.MODEL) + " not found on / (upload it, see README)", 1)
+      return false
+    end
+    var f = open(fn, "rb")
     self.model = f.readbytes()       # must stay referenced: TFL keeps a pointer into it
     f.close()
+    log("FER: model " + fn + " (" + str(size(self.model)) + " bytes)", 2)
     if size(self.model) % 8 != 0 log("FER: model size not 8-byte multiple", 1) return false end
     TFL.begin("BUF")
     self.tfl_ok = TFL.load(self.model, self.out, self.ARENA)
@@ -420,7 +474,7 @@ class Ferraris
              "test": false}
     if opt != nil for k : opt.keys() j[k] = opt[k] end end
     if size(j["rois"]) == 0 log("FER: no ROIs configured", 1) self.err = "no ROIs" return false end
-    if !self.tfl_start() self.err = "TFL.load failed" return false end
+    if !self.tfl_start() self.err = (self.model == nil) ? "model file not found" : "TFL.load failed" return false end
     self.busy = true
     self.err = nil
     self.job = j
@@ -506,14 +560,14 @@ class Ferraris
     if self.busy return tasmota.resp_cmnd_failed() end
     var jpg = self.snap_jpeg()
     if jpg == nil return tasmota.resp_cmnd_failed() end
-    var f = open("ferraris_snap.jpg", "wb")
+    var f = open("/ferraris_snap.jpg", "wb")
     f.write(jpg)
     f.close()
     var crops = self.capture_crops()
     var n = crops == nil ? 0 : size(crops)
     if n > 0
       var m = self.mosaic(crops, false)
-      f = open("ferraris_crops.rgb", "wb")
+      f = open("/ferraris_crops.rgb", "wb")
       f.write(m)
       f.close()
     end
@@ -558,5 +612,13 @@ class Ferraris
   end
 end
 
-ferraris = Ferraris()
-load('ferraris_ui.be')
+# tasmota.wd is only valid while this file is being loaded: hand it to the instance now.
+# Guard against a second copy (e.g. ferraris.tapp installed while a loose /autoexec.be
+# still loads /ferraris.be): two instances would both register the commands and the UI.
+import global
+if global.contains("ferraris") && global.ferraris != nil
+  log("FER: already loaded (from '" + str(global.ferraris.wd) + "'), skipping " + tasmota.wd + "ferraris.be", 2)
+else
+  ferraris = Ferraris(tasmota.wd)
+  load(ferraris.file("ferraris_ui.be"))
+end
