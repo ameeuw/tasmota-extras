@@ -19,4 +19,6 @@ ulp_apply_default_sources(${ULP_APP_NAME})
 ulp_add_build_binary_targets(${ULP_APP_NAME})
 
 # Set custom compile flags
-target_compile_options(${ULP_APP_NAME} PRIVATE -msave-restore)
+# -fno-tree-loop-distribute-patterns: don't turn byte loops into memcpy/memset
+# calls (newlib's versions cost LP RAM)
+target_compile_options(${ULP_APP_NAME} PRIVATE -msave-restore -fno-tree-loop-distribute-patterns)

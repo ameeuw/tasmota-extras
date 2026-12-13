@@ -5,7 +5,9 @@ import ulp2berry
 # LP UART SML reader
 #
 # The LP core reads SML telegrams from the LP UART (RX = GPIO4 on ESP32-C6,
-# 9600 8N1) and stores the values of the configured OBIS codes in LP RAM.
+# 9600 8N1) and stores the values of the configured OBIS codes in LP RAM as
+# raw integers (int64) plus the meter's scaler, so nothing is lost to float
+# rounding (0.01 Wh on a 500 kWh counter). This driver presents them scaled.
 # Berry reads/writes the OBIS table and the values through ULP.get_mem/set_mem.
 #
 # The LP core is meant to run the same binary the whole time. LP RAM survives
@@ -19,7 +21,8 @@ import ulp2berry
 # if the file is missing or invalid, the binary's defaults stay.
 #
 # Demo/loopback: `send_test()` (command `sml_test_send`) opens an HP serial
-# port with TX on GPIO7 and sends a recorded eHZ telegram. Bridge GPIO7 -> GPIO4
+# port with TX on GPIO7 and sends a recorded eHZ telegram or an AS2020-like
+# one (secIndex, counter and power move on every send). Bridge GPIO7 -> GPIO4
 # to feed it into the LP UART. The HP port is only opened on first use.
 class lp_uart_sml_class : ulp2berry.ulp2berry_class
     var ser
@@ -34,6 +37,7 @@ class lp_uart_sml_class : ulp2berry.ulp2berry_class
     var last_hb               # last LP heartbeat and its rate per second
     var hb_rate
     var start_note            # why the binary was (re)loaded, for the UI
+    var as_state              # AS2020 test telegram: [secIndex, import raw, 0.1 W*s remainder]
 
     # LP UART settings (fixed pins on the C6/C5, see init_lp_uart)
     static UART_RX = 4
@@ -46,7 +50,9 @@ class lp_uart_sml_class : ulp2berry.ulp2berry_class
     # LP RAM layout (word indexes), rendered by ulp2berry
     static OBIS_CONFIGS_ADDR = {{symbols.ulp_obis_configs.address}}
     static OBIS_CONFIGS_WORDS = {{symbols.ulp_obis_configs.length}}
-    static OBIS_VALUES_ADDR = {{symbols.ulp_obis_values.address}}
+    static OBIS_RAW_ADDR = {{symbols.ulp_obis_raw.address}}     # int64 per entry (2 words)
+    static SEC_INDEX_ADDR = {{symbols.ulp_sml_sec_index.address}}
+    static SEC_FLAGS_ADDR = {{symbols.ulp_sml_sec_flags.address}}
     static FRAME_COUNT_ADDR = {{symbols.ulp_sml_frame_count.address}}
     static UNEXPECTED_COUNT_ADDR = {{symbols.ulp_sml_unexpected_count.address}}
     static UNEXPECTED_TOTAL_ADDR = {{symbols.ulp_sml_unexpected_total.address}}
@@ -60,7 +66,7 @@ class lp_uart_sml_class : ulp2berry.ulp2berry_class
     static LOAD_STAMP_ADDR = {{symbols.ulp_lp_load_stamp.address}}
     static VERSION_ADDR = {{symbols.ulp_lp_sml_version.address}}
     static STACK_TOP_ADDR = {{symbols.ulp___stack_top.address}}
-    static LP_VERSION = 0x534D4C02      # lp_sml_version in main.c ("SML" + 2)
+    static LP_VERSION = 0x534D4C03      # lp_sml_version in main.c ("SML" + 3)
     static LEARN_ENTRY_WORDS = 4        # sizeof(LearnEntry) = 16 bytes
     static OBIS_CONFIG_WORDS = 2       # sizeof(MeterConfig) = 8 bytes
     # .vector/.text/.rodata end where the first .data variable (obis_configs)
@@ -335,16 +341,85 @@ class lp_uart_sml_class : ulp2berry.ulp2berry_class
       return self.get_obis_config(index)
     end
 
-    def get_obis_value(index)
+    # Raw value of entry `index`: [lo, hi, meter scaler]; value = (hi:lo) x 10^scaler
+    def get_obis_raw(index)
       self.check_index(index, self.num_configs() - 1)
-      return self.get_float(self.OBIS_VALUES_ADDR, index)
+      var a = self.OBIS_RAW_ADDR + index * 2
+      return [self.get_int(a), self.get_int(a + 1), self.meter_scaler(index)]
+    end
+
+    # Scaled value as a real (Berry reals are 32-bit floats: for display only,
+    # use value_str() for the exact value)
+    def get_obis_value(index)
+      var r = self.get_obis_raw(index)
+      return real(self.dec64(r[0], r[1], r[2]))
+    end
+
+    # Exact scaled value as a decimal string, e.g. "523767.69"
+    def value_str(index)
+      var r = self.get_obis_raw(index)
+      return self.dec64(r[0], r[1], r[2])
+    end
+
+    # Exact decimal of the int64 (hi:lo) x 10^scaler, with Berry's 32-bit ints:
+    # 16-bit limbs, divided by 10 digit by digit
+    static def dec64(lo, hi, scaler)
+      var l = [lo & 0xffff, (lo >> 16) & 0xffff, hi & 0xffff, (hi >> 16) & 0xffff]
+      var neg = hi < 0
+      if neg
+        var c = 1
+        for i:0..3
+          var v = (~l[i] & 0xffff) + c
+          l[i] = v & 0xffff
+          c = v >> 16
+        end
+      end
+      var d = ""
+      while true
+        var r = 0
+        var nz = false
+        var i = 3
+        while i >= 0
+          var cur = (r << 16) | l[i]
+          l[i] = cur / 10
+          r = cur % 10
+          if l[i] != 0 nz = true end
+          i -= 1
+        end
+        d = str(r) + d
+        if !nz break end
+      end
+      if scaler == nil scaler = 0 end
+      if scaler > 0 && d != "0"
+        for i:1..scaler d += "0" end
+      elif scaler < 0
+        var n = -scaler
+        while size(d) <= n d = "0" + d end
+        d = d[0..size(d)-n-1] + "." + d[size(d)-n..]
+      end
+      return neg ? "-" + d : d
+    end
+
+    # Write raw value + meter scaler of entry `index` (moving values in write_table)
+    def set_obis_raw(index, r)
+      var a = self.OBIS_RAW_ADDR + index * 2
+      self.set_int(r[0], a)
+      self.set_int(r[1], a + 1)
+      var w = self.get_int(self.SCALERS_ADDR + index / 4)
+      var b = bytes(-4)
+      b.seti(0, w, 4)
+      b.seti(index % 4, r[2], 1)
+      self.set_int(b.geti(0, 4), self.SCALERS_ADDR + index / 4)
     end
 
     def get_obis_values()
       var obis_values_list = []
       for i:0..(self.num_configs()-1)
         var obis_config = self.get_obis_config(i)
-        obis_config["value"] = self.get_obis_value(i)
+        var r = self.get_obis_raw(i)
+        obis_config["value"] = self.dec64(r[0], r[1], r[2])
+        obis_config["raw"] = self.dec64(r[0], r[1], 0)
+        obis_config["meter_scaler"] = r[2]
         obis_values_list.push(obis_config)
       end
       return obis_values_list
@@ -457,7 +532,7 @@ class lp_uart_sml_class : ulp2berry.ulp2berry_class
       var old = {}
       var old_ms = {}
       for c:self.get_table()
-        old[c["obis"]] = self.get_obis_value(c["index"])
+        old[c["obis"]] = self.get_obis_raw(c["index"])
         old_ms[c["obis"]] = self.entry_ms_at(c["index"])
       end
       var n = self.num_configs()
@@ -471,10 +546,10 @@ class lp_uart_sml_class : ulp2berry.ulp2berry_class
             self.set_obis_config(i, e["obis"], e["unit"], e["scaler"])
           end
           var v = old.find(e["obis"])
-          self.set_float(v != nil ? v : 0.0, self.OBIS_VALUES_ADDR, i)
+          self.set_obis_raw(i, v != nil ? v : [0, 0, 0])
         else
           self.clear_obis_config(i)
-          self.set_float(0.0, self.OBIS_VALUES_ADDR, i)
+          self.set_obis_raw(i, [0, 0, 0])
         end
         i -= 1
       end
@@ -629,15 +704,9 @@ class lp_uart_sml_class : ulp2berry.ulp2berry_class
         if cfg_unit == unit continue end          # configured since: not news
         var lo = self.get_int(a + 2)
         var hi = self.get_int(a + 3)
-        var raw
-        if (hi == 0 && lo >= 0) || (hi == -1 && lo < 0)
-          raw = lo
-        else
-          raw = real(hi) * 4294967296.0 + (lo < 0 ? real(lo) + 4294967296.0 : real(lo))
-        end
         var scaler = b.geti(7, 1)
-        var e = {"obis": hex, "unit": unit, "scaler": scaler, "raw": raw,
-                 "value": real(raw) * self.pow10(scaler)}
+        var e = {"obis": hex, "unit": unit, "scaler": scaler, "raw": self.dec64(lo, hi, 0),
+                 "value": self.dec64(lo, hi, scaler)}
         if cfg_unit != nil e["table_unit"] = cfg_unit end
         out.push(e)
       end
@@ -661,7 +730,8 @@ class lp_uart_sml_class : ulp2berry.ulp2berry_class
     # itself), so that end is approximate.
     def stack_info()
       var last = 0
-      for a:[self.OBIS_CONFIGS_ADDR + self.OBIS_CONFIGS_WORDS, self.OBIS_VALUES_ADDR + self.num_configs(),
+      for a:[self.OBIS_CONFIGS_ADDR + self.OBIS_CONFIGS_WORDS, self.OBIS_RAW_ADDR + 2 * self.num_configs(),
+             self.SEC_INDEX_ADDR + 1, self.SEC_FLAGS_ADDR + 1,
              self.FRAME_COUNT_ADDR + 1, self.UNEXPECTED_COUNT_ADDR + 1, self.UNEXPECTED_TOTAL_ADDR + 1,
              self.CRC_ERROR_ADDR + 1, self.SEEN_MASK_ADDR + 1, self.SCALERS_ADDR + 3,
              self.LEARN_ADDR + self.LEARN_WORDS, self.LEARN_VALID_ADDR + 1, self.HEARTBEAT_ADDR + 1,
@@ -701,6 +771,8 @@ class lp_uart_sml_class : ulp2berry.ulp2berry_class
         "crc": run ? self.get_int(self.CRC_ERROR_ADDR) : 0,
         "hb_rate": self.hb_rate,
         "loaded_utc": run ? self.get_int(self.LOAD_STAMP_ADDR) : 0,
+        "sec_index": run && (self.get_int(self.SEC_FLAGS_ADDR) & 2) ? self.get_int(self.SEC_INDEX_ADDR) : nil,
+        "sec_last": run ? (self.get_int(self.SEC_FLAGS_ADDR) & 1) != 0 : false,
         "stack_region": st["region"],
         "stack_peak": st["peak"],
         "age": age,
@@ -710,13 +782,6 @@ class lp_uart_sml_class : ulp2berry.ulp2berry_class
       }
     end
 
-    # Value with as many decimals as the scaler implies
-    static def fmt_value(v, scaler)
-      if v != v return "null" end          # NaN: keep the JSON valid
-      var d = scaler < 0 ? -scaler : 0
-      if d > 6 d = 6 end
-      return format(f"%.{d}f", v)
-    end
 
     #####################################################################
     # Test telegrams (loopback GPIO7 -> GPIO4)
@@ -733,12 +798,71 @@ class lp_uart_sml_class : ulp2berry.ulp2berry_class
       return bytes("1b1b1b1b010101017607000c0408872d620062007263010176010107000c069e2d0f0b06454d4801001d4615ca0101632b8e007607000c0408872e620062007263070177010b06454d4801001d4615ca0172620165069efa837777078181c78203ff0101010104454d480177070100000009ff010101010b06454d4801001d4615ca0177070100010800ff63018201621e52ff5600000074ea0177070100010801ff0101621e52ff59000000000012d6870177070100010802ff0101621e52ff56000000000001770701000f0700ff0101621b52ff5500002f650177078181c78205ff010101018302ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff01010163b93f007607000c0408873162006200726302017101636a5300001b1b1b1b1a01b69d")
     end
 
-    # kind: nil/"" = the eHZ telegram, "crc" = same with the 1.8.1 value
-    # changed but the CRC left as is, "junk" = 32 bytes of garbage
+    # AS2020-like telegram (Honeywell/Elster): recorded, meter ID, client ID and
+    # transaction ID replaced by dummies (test/make_as2020_dummy.py). 1.8.0 and
+    # 2.8.0 with scaler -2 (0.01 Wh), 16.7.0 int16 with scaler -1, secIndex in
+    # refTime and actSensorTime.
+    static def as2020_bin()
+      return bytes("1b1b1b1b0101010176080000000000001662016200726301017601070000000000070930303030303030320b0a01454c53000000000572620165026a2e12620163c3d200760b31303030303030303031620162007263070177010b0a01454c530000000005070100620affff72620165026a2e127577070100603201010101010104454c530177070100600100ff010101010b0a01454c5300000000050177070100010800ff6410010401621e52fe65031f34c10177070100020800ff0101621e52fe649173cc0177070100100700ff0101621b52ff5300e0010101638f900076080000000000001862016200726302017101633d9e00001b1b1b1b1a0148db")
+    end
+
+    # CRC-16/X-25 (SML transport and message CRC)
+    static def crc_x25(b, from, to)
+      var crc = 0xFFFF
+      for i:from..to
+        crc ^= b[i]
+        for k:0..7
+          crc = (crc & 1) ? ((crc >> 1) ^ 0x8408) : (crc >> 1)
+        end
+      end
+      return crc ^ 0xFFFF
+    end
+
+    # The AS2020 telegram with secIndex, 1.8.0 and 16.7.0 patched in (fixed
+    # widths: uint32, uint32, int16), message and transport CRCs recomputed
+    static def as2020_telegram(sec, import_raw, power_raw)
+      var b = lp_uart_sml_class.as2020_bin()
+      b.set(58, sec, -4)                       # refTime (big endian)
+      b.set(112, sec, -4)                      # actSensorTime
+      b.set(176, import_raw, -4)               # 1.8.0, 0.01 Wh
+      b.set(215, power_raw & 0xffff, -2)       # 16.7.0, 0.1 W, signed
+      var c = lp_uart_sml_class.crc_x25(b, 8, 63)
+      b.set(65, c, 2)                          # message CRCs: LSB first
+      c = lp_uart_sml_class.crc_x25(b, 68, 219)
+      b.set(221, c, 2)
+      c = lp_uart_sml_class.crc_x25(b, 0, 253)
+      b.set(254, c, 2)                         # transport CRC: LSB first
+      return b
+    end
+
+    # Next AS2020 test telegram: the secIndex follows the HP clock, the power
+    # cycles 20..56 W and the import counter integrates it (0.01 Wh steps)
+    def next_as2020()
+      var now_s = tasmota.millis() / 1000
+      # [secIndex - uptime, import raw, 0.1 W*s remainder, uptime of the last send, last secIndex]
+      if self.as_state == nil self.as_state = [40513042 - now_s, 52376769, 0, now_s, 0] end
+      var st = self.as_state
+      var dt = now_s - st[3]
+      var sec = st[0] + now_s
+      if sec <= st[4] sec = st[4] + 1 end              # strictly increasing
+      var power = 200 + (sec % 37) * 10                 # 0.1 W
+      var ws = st[2] + power * dt                       # 0.1 W*s since the last send
+      st[1] += ws / 360                                 # 360 x 0.1 W*s = 0.01 Wh
+      st[2] = ws % 360
+      st[3] = now_s
+      st[4] = sec
+      return self.as2020_telegram(sec, st[1], power)
+    end
+
+    # kind: nil/""/"ehz" = the eHZ telegram, "as2020" = the AS2020-like one,
+    # "crc" = eHZ with the 1.8.1 value changed but the CRC left as is,
+    # "junk" = 32 bytes of garbage
     def send_test(kind)
       import string
       var b
-      if kind == "junk"
+      if kind == "as2020"
+        b = self.next_as2020()
+      elif kind == "junk"
         b = bytes("55aa00ff13374242deadbeef0102030405060708090a0b0c0d0e0f1011121314")
       elif kind == "crc"
         b = self.ehz_bin()
@@ -765,7 +889,7 @@ class lp_uart_sml_class : ulp2berry.ulp2berry_class
       import webserver
       var msg = ""
       for c:self.get_table()
-        var v = self.fmt_value(self.get_obis_value(c["index"]), c["scaler"])
+        var v = self.value_str(c["index"])
         var tip = self.obis_text(c["obis"])
         msg += f"<tr><th title='OBIS {tip}'>{webserver.html_escape(c['name'])}</th><td style='text-align:left'>{v} {self.unit_symbol(c['unit'])}</td></tr>"
       end
@@ -779,7 +903,7 @@ class lp_uart_sml_class : ulp2berry.ulp2berry_class
       if size(t) == 0 return end
       var parts = []
       for c:t
-        parts.push(f"\"{c['name']}\":{self.fmt_value(self.get_obis_value(c['index']), c['scaler'])}")
+        parts.push(f"\"{c['name']}\":{self.value_str(c['index'])}")
       end
       tasmota.response_append(',"SML":{' + parts.concat(",") + '}')
     end
@@ -872,8 +996,9 @@ if tasmota
     return json.dump({"sml_reload": ok ? "loaded" : "failed"})
   end))
 
-  # demo only: send the recorded eHZ telegram on GPIO7 (bridge GPIO7 -> GPIO4)
-  # sml_test_send crc|junk: telegram with a bad CRC / 32 garbage bytes
+  # demo only: send a test telegram on GPIO7 (bridge GPIO7 -> GPIO4)
+  # sml_test_send [ehz|as2020|crc|junk]: eHZ (default), AS2020-like (moving
+  # secIndex/counter/power), eHZ with a bad CRC, 32 garbage bytes
   tasmota.add_cmd('sml_test_send', lp_uart_sml_cmd_wrap(def (payload, payload_json)
     import json
     var n = lp_uart_sml.lp_uart_sml.send_test(payload)

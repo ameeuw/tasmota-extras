@@ -1,7 +1,9 @@
 #include <string.h>
 
 #include "sml.h"
+#ifdef SML_CRC_TABLE
 #include "smlCrcTable.h"
+#endif
 
 #ifdef SML_DEBUG
 char logBuff[200];
@@ -61,14 +63,34 @@ static unsigned char len = 4;
 static unsigned char listBuffer[MAX_LIST_SIZE]; /* keeps a list
                                                    as length + state + data  */
 static unsigned char listPos = 0;
+/* The entry in listBuffer was already returned by smlOBISRaw(). Trailing
+ * empty elements of the enclosing list (e.g. listSignature/actGatewayTime
+ * after the last valList entry) fire SML_LISTEND again while listBuffer still
+ * holds that entry; without this flag it would be reported twice. */
+static bool listConsumed = false;
+/* SML_Time detection: level and listBuffer position of the last 2-element
+ * list (0xFF: none). A [uint8 1, uintN] list is a secIndex. */
+static unsigned char timeLevel = 0xFF;
+static unsigned char timePos = 0;
+static bool secIndexSeen = false;
+static uint32_t secIndexValue = 0;
 
 void crc16(unsigned char byte)
 {
+#ifdef SML_CRC_TABLE
 #ifdef ARDUINO
   crc =
       pgm_read_word_near(&smlCrcTable[(byte ^ crc) & 0xff]) ^ (crc >> 8 & 0xff);
 #else
   crc = smlCrcTable[(byte ^ crc) & 0xff] ^ (crc >> 8 & 0xff);
+#endif
+#else
+  /* CRC-16/X-25 bit by bit: same result as the table, 512 B less (LP RAM) */
+  crc ^= byte;
+  for (unsigned char b = 0; b < 8; b++)
+  {
+    crc = (crc & 1) ? (crc >> 1) ^ 0x8408 : (crc >> 1);
+  }
 #endif
 }
 
@@ -104,14 +126,55 @@ void smlNewList(unsigned char size)
   // @todo workaround for lists inside obis lists
   if (size > 5)
   {
+    /* no memset: every reader is bounded by listPos (saves newlib's memset
+     * in LP RAM) */
     listPos = 0;
-    memset(listBuffer, '\0', MAX_LIST_SIZE);
+    listConsumed = false;
+    timeLevel = 0xFF;
   }
   else
   {
+    if (size == 2)
+    {
+      /* maybe an SML_Time: CHOICE tag + value */
+      timeLevel = currentLevel;
+      timePos = listPos;
+    }
     pushListBuffer(size);
     pushListBuffer(currentState);
   }
+}
+
+/* A 2-element list just ended: if it is [uint8 1, uint8..uint32] it is an
+ * SML_Time with a secIndex (actSensorTime, refTime or valTime). */
+static void checkTime(void)
+{
+  unsigned char p = timePos, s2;
+  uint32_t v = 0;
+  timeLevel = 0xFF;
+  if (listPos >= MAX_LIST_SIZE || p + 7 > listPos)
+    return;
+  if (listBuffer[p] != 2 || listBuffer[p + 1] != SML_LISTSTART ||
+      listBuffer[p + 2] != 1 || listBuffer[p + 3] != SML_DATA_UNSIGNED_INT ||
+      listBuffer[p + 4] != 1)
+    return;
+  p += 5;
+  s2 = listBuffer[p];
+  if (listBuffer[p + 1] != SML_DATA_UNSIGNED_INT || s2 < 1 || s2 > 4 ||
+      p + 2 + s2 != listPos)
+    return;
+  for (unsigned char y = 0; y < s2; y++)
+    v = (v << 8) | listBuffer[p + 2 + y];
+  secIndexValue = v;
+  secIndexSeen = true;
+}
+
+bool smlSecIndex(uint32_t *sec)
+{
+  if (!secIndexSeen)
+    return false;
+  *sec = secIndexValue;
+  return true;
 }
 
 void checkMagicByte(unsigned char byte)
@@ -245,6 +308,8 @@ sml_states_t smlState(unsigned char currentByte)
       crc16(currentByte);
       crc16(currentByte);
       crc16(currentByte);
+      secIndexSeen = false;
+      timeLevel = 0xFF;
       setState(SML_VERSION, 4);
     }
     break;
@@ -318,6 +383,8 @@ sml_states_t smlState(unsigned char currentByte)
       SML_LOG("\n");
       SML_TREELOG(currentLevel, "LISTEND on level %i\n", currentLevel);
       currentState = SML_LISTEND;
+      if (currentLevel == timeLevel)
+        checkTime();
     }
     else if (len == 0)
     {
@@ -354,7 +421,7 @@ bool smlOBISCheck(unsigned char *obis)
 #endif
 
   // Compare the actual values
-  return (memcmp(obis, &listBuffer[2], 6) == 0);
+  return listPos >= 8 && (memcmp(obis, &listBuffer[2], 6) == 0);
 }
 
 void smlOBISManufacturer(unsigned char *str, int maxSize)
@@ -467,9 +534,10 @@ bool smlOBISRaw(unsigned char *obis, unsigned char *unit, signed char *scaler,
 {
   unsigned int i = 0;
   unsigned char pos = 0, size, type, have = 0;
-  if (listPos < 8 || listBuffer[0] != 6)
+  if (listConsumed || listPos < 8 || listBuffer[0] != 6)
     return false;
-  memcpy(obis, &listBuffer[2], 6);
+  for (unsigned char k = 0; k < 6; k++)
+    obis[k] = listBuffer[2 + k];
   while (i + 2 <= listPos && pos < 6)
   {
     pos++;
@@ -522,7 +590,10 @@ bool smlOBISRaw(unsigned char *obis, unsigned char *unit, signed char *scaler,
     }
     i += size;
   }
-  return have == 7;
+  if (have != 7)
+    return false;
+  listConsumed = true;
+  return true;
 }
 
 void smlOBISUnit(float *val, sml_units_t unit)

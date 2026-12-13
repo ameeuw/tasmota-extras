@@ -39,19 +39,22 @@ class lp_uart_sml_config_class
 
   # GET /lp_uart_sml?st=1 -> {"v":{obis hex:[value, age s, meter scaler]},
   #                           "d":{diagnostics}, "l":[learned entries]}
-  # age and meter scaler are null until the entry was in a good telegram
+  # age and meter scaler are null until the entry was in a good telegram.
+  # The value is written as an exact decimal (json.dump would go through a
+  # 32-bit float and lose e.g. the 0.01 Wh of a 500 kWh counter).
   def send_status()
     import json
     import lp_uart_sml
     var sml = lp_uart_sml.lp_uart_sml
-    var v = {}
+    var v = []
     for e:sml.get_table()
       var i = e["index"]
       var age = sml.entry_age(i)
-      v[e["obis"]] = [sml.get_obis_value(i), age, age != nil ? sml.meter_scaler(i) : nil]
+      var msc = age != nil ? str(sml.meter_scaler(i)) : "null"
+      v.push(f"\"{e['obis']}\":[{sml.value_str(i)},{json.dump(age)},{msc}]")
     end
     webserver.content_open(200, "application/json")
-    webserver.content_send(json.dump({"v": v, "d": sml.diagnostics(), "l": sml.get_learned()}))
+    webserver.content_send('{"v":{' + v.concat(",") + '},"d":' + json.dump(sml.diagnostics()) + ',"l":' + json.dump(sml.get_learned()) + '}')
     webserver.content_close()
   end
 
@@ -62,7 +65,7 @@ class lp_uart_sml_config_class
     webserver.content_close()
   end
 
-  # POST /lp_uart_sml: a=save&t=<json table> | a=test&k=[crc|junk] | a=reload
+  # POST /lp_uart_sml: a=save&t=<json table> | a=test&k=[ehz|as2020|crc|junk] | a=reload
   def post_lp_uart_sml()
     if !webserver.check_privileged_access() return nil end
     import json
@@ -81,7 +84,7 @@ class lp_uart_sml_config_class
       elif a == "test"
         var k = webserver.arg("k")
         var n = sml.send_test(k)
-        self.send_json({"ok": true, "bytes": n, "kind": size(k) ? k : "eHZ telegram"})
+        self.send_json({"ok": true, "bytes": n, "kind": size(k) ? k : "ehz"})
       elif a == "reload"
         var ok = sml.reload_lp()
         if ok
