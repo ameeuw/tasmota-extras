@@ -1,69 +1,49 @@
 | Supported Targets | ESP32-C5 | ESP32-C6 | ESP32-P4 |
 | ----------------- | -------- | -------- | -------- |
 
-# LP UART Print Example
+# LP UART SML Example
 
-(See the README.md file in the upper level 'examples' directory for more information about examples.)
+The LP core reads SML telegrams (smart-meter IR head) from the LP UART, parses them with
+[sml_parser](https://github.com/olliiiver/sml_parser) and stores the values of up to 9 configured
+OBIS codes in LP RAM. Tasmota/Berry reads the values and edits the OBIS table through `ULP.get_mem/set_mem`.
 
-## Overview
+## Wiring
 
-This example demonstrates how to use print statements from a program running on the LP core.
+| | ESP32-C6 / C5 | ESP32-P4 |
+|---|---|---|
+| LP UART RX (meter IR head TX) | GPIO4 | GPIO15 |
+| LP UART TX (unused) | GPIO5 | GPIO14 |
 
-## How to use example
+The LP UART pins are fixed (IOMUX); the driver rejects any other pin. **9600 baud, 8N1** (the usual SML setting).
 
-### Hardware Required
+### Loopback demo without a meter
 
-To run this example, you should have an ESP based development board that supports the LP UART peripheral on the LP Core and a host machine with a serial input connection.
+`sml_test_send` (Berry: `lp_uart_sml.lp_uart_sml.send_ehz_bin()`) opens an HP serial port with TX on **GPIO7**
+and sends a recorded eHZ telegram. Bridge **GPIO7 -> GPIO4**. Expected values with the default table plus
+`set_obis_config 2,01000f0700ff,27,-1`:
 
-#### Pin Assignment:
+| index | OBIS | unit | value |
+|---|---|---|---|
+| 0 | 1-0:1.8.1 (`0100010801ff`) | 30 (Wh) | 123456.7 |
+| 1 | 1-0:1.8.0 (`0100010800ff`) | 30 (Wh) | 2993.0 |
+| 2 | 1-0:15.7.0 (`01000f0700ff`) | 27 (W) | 1213.3 |
 
-**Note:** The following pin assignments are used by default.
+The HP port (GPIO6/7) is only opened on the first `sml_test_send`.
 
+## Tasmota commands
 
-|                         | Tx     |
-| ----------------------- | -------|
-| ESP32-C6                | GPIO5  |
-| ESP32-C5                | GPIO5  |
-| ESP32-P4                | GPIO14 |
-| Host machine            | Rx     |
+| command | |
+|---|---|
+| `get_obis_values` | table with values (JSON) |
+| `get_obis_configs` / `get_obis_config <i>` | OBIS table |
+| `set_obis_config <i>,<obis hex>,<unit>,<scaler>` | set entry `i` (0..8). Entry 9 is kept at unit 0 as table terminator |
+| `get_obis_value <i>` | one value |
+| `sml_test_send` | demo: send the test telegram on GPIO7 |
 
-### Build and Flash
+Web: `/lp_uart_sml` shows and edits the table.
 
-Enter `idf.py -p PORT flash monitor` to build, flash and monitor the project.
+## Build
 
-(To exit the serial monitor, type ``Ctrl-]``.)
-
-See the [Getting Started Guide](https://docs.espressif.com/projects/esp-idf/en/latest/get-started/index.html) for full steps to configure and use ESP-IDF to build projects.
-
-Use another serial monitor program/instance such as idf.py monitor, minicom or miniterm to send and receive data from the LP core.
-The default baudrate used for the example is 115200. Care must be taken that the configuration matches on both the device and the serial terminal.
-
-## Example Output
-
-The log output from the serial monitor connected to the main core should indicate that the LP core and the LP UART peripheral have been successfully initialized. The main CPU would then enter deep sleep mode.
-
-```bash
-Not an LP core wakeup. Cause = 0
-Initializing...
-LP UART initialized successfully
-LP core loaded with firmware and running successfully
-Entering deep sleep...
-```
-
-The log output from the serial monitor connected to the LP core should display output as below -
-
-```bash
-Hello from the LP core!!
-This program has run 1 times
-**************************
-Hello from the LP core!!
-This program has run 2 times
-**************************
-Hello from the LP core!!
-This program has run 3 times
-**************************
-```
-
-## Troubleshooting
-
-(For any technical queries, please open an [issue](https://github.com/espressif/esp-idf/issues) on GitHub. We will get back to you as soon as possible.)
+Build the LP binary with ESP-IDF (`idf.py set-target esp32c6 && idf.py build`, or `run_docker.sh -p <path>`),
+then render the Berry files with `ulp2berry -r -w`. Load the result manually first
+(`br load("lp_uart_sml.autoexec.be")`); only rename it to `autoexec.be` once it has run cleanly.

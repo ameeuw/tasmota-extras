@@ -9,7 +9,59 @@ var ulp2berry = module('ulp2berry')
 # and data type conversions
 class ulp2berry_class : Driver
     var ulp_sleep_time
-  
+
+    # Size of the LP/ULP memory reserved for the program in 32-bit words
+    # (CONFIG_ULP_COPROC_RESERVE_MEM = 8192 bytes in Tasmota's C6 build).
+    # ULP.get_mem/set_mem do no bounds checks at all, so every access from
+    # this class goes through check_mem().
+    static ULP_MEM_WORDS = 2048
+
+    # Raise if a word index lies outside the ULP reserved memory
+    def check_mem(pos)
+      if type(pos) != 'int' || pos < 0 || pos >= self.ULP_MEM_WORDS
+        raise "index_error", format("ULP word index %s out of range 0..%i", pos, self.ULP_MEM_WORDS - 1)
+      end
+    end
+
+    # Initialize the LP UART without risking an abort/reboot.
+    # The firmware's ULP.uart_init uses ESP_ERROR_CHECK, so any argument the
+    # IDF driver rejects aborts (and from autoexec.be: boot-loops) the device.
+    # Only the IOMUX pins are accepted by the driver on these chips, so the
+    # arguments are validated here before the call. `config` is a
+    # serial.SERIAL_xxx constant (Arduino value, e.g. 8N1 = 0x800001C).
+    # @return bool true if the UART was initialized
+    def init_lp_uart(rx, tx, baud, config)
+      import ULP
+      if config == nil config = serial.SERIAL_8N1 end
+      var arch = tasmota.arch()
+      # LP UART fixed pins (rx, tx) per target, see soc/<target>/lp_uart_pins
+      var pins = {'esp32c6': [4, 5], 'esp32c5': [4, 5], 'esp32p4': [15, 14]}
+      var ok_pins = pins.find(arch)
+      if ok_pins == nil
+        print(format("ULP: LP UART not supported on %s", arch))
+        return false
+      end
+      if rx != ok_pins[0] || tx != ok_pins[1]
+        print(format("ULP: LP UART on %s needs rx=%i tx=%i (got rx=%s tx=%s)", arch, ok_pins[0], ok_pins[1], rx, tx))
+        return false
+      end
+      if type(baud) != 'int' || baud < 300 || baud > 115200
+        print(format("ULP: LP UART baud %s out of range 300..115200", baud))
+        return false
+      end
+      if type(config) != 'int' || (config & ~0x0800003F) != 0 || ((config & 0x30) >> 4) == 0 || (config & 0x3) == 1
+        print(format("ULP: LP UART config %s not supported", config))
+        return false
+      end
+      try
+        ULP.uart_init(rx, tx, baud, config)
+      except .. as e, m
+        print(format("ULP: LP UART init failed: %s %s", e, m))
+        return false
+      end
+      return true
+    end
+
     # Returns the ULP binary code as a byte array
     # The binary is embedded as a base64 string during template processing
     # @return bytes The ULP binary code
@@ -37,6 +89,7 @@ class ulp2berry_class : Driver
       end
       
       import ULP
+      self.check_mem(address + index)
       var float_bytes = bytes(-4)
       float_bytes.seti(0, ULP.get_mem(address+index), 4)
       return float_bytes.getfloat(0)
@@ -52,6 +105,7 @@ class ulp2berry_class : Driver
         index = 0
       end
       import ULP
+      self.check_mem(address + index)
       var float_bytes = bytes(-4)
       float_bytes.setfloat(0, value)
       ULP.set_mem(address + index, float_bytes.geti(0,4))
@@ -67,6 +121,7 @@ class ulp2berry_class : Driver
         index = 0
       end
       import ULP
+      self.check_mem(address + index)
       return ULP.get_mem(address+index)
     end
 
@@ -80,6 +135,7 @@ class ulp2berry_class : Driver
         index = 0
       end
       import ULP
+      self.check_mem(address + index)
       ULP.set_mem(address + index, value)
       return self.get_int(address, index)
     end
@@ -90,10 +146,14 @@ class ulp2berry_class : Driver
     # @return string The string read from memory
     def get_string(address, length)
       import ULP
-      var char_bytes = bytes(-4 * (length+1))
-      for i:0..length
+      self.check_mem(address)
+      self.check_mem(address + length - 1)
+      var char_bytes = bytes(-4 * length)
+      for i:0..length-1
         char_bytes.seti(i * 4, ULP.get_mem(address+i), 4)
       end
+      # asstring() stops at the first NUL; a full buffer has no NUL, so add one
+      char_bytes.add(0, 1)
       return char_bytes.asstring()
     end
 
@@ -104,8 +164,15 @@ class ulp2berry_class : Driver
     # @return string The string read back from memory for verification
     def set_string(value, address, length)
       import ULP
+      self.check_mem(address)
+      self.check_mem(address + length - 1)
+      # keep room for the terminating NUL, then zero-pad to `length` words
       var char_bytes = bytes().fromstring(value)
-      for i:0..length
+      if char_bytes.size() > 4 * length - 1
+        char_bytes.resize(4 * length - 1)
+      end
+      char_bytes.resize(4 * length)
+      for i:0..length-1
         ULP.set_mem(address+i, char_bytes.geti(i * 4, 4))
       end
       return self.get_string(address, length)

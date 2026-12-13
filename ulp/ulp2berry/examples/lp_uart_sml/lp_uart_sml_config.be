@@ -29,8 +29,10 @@ class lp_uart_sml_config_class
         webserver.content_send("<p><form id=lp_uart_sml style='display: block;' action='/lp_uart_sml' method='post'>")
         webserver.content_send(format("<table style='width:100%%'>"))
         
-        var obis_configs = tasmota.cmd('get_obis_configs')
-        if (obis_configs)
+        import lp_uart_sml
+        var sml = lp_uart_sml.lp_uart_sml
+        var obis_configs = sml.lp_running ? sml.get_obis_configs() : nil
+        if obis_configs != nil && size(obis_configs) > 0
           webserver.content_send("<th>OBIS</th><th>Unit</th><th>Scaler</th>")
           for obis_config:obis_configs
             webserver.content_send(
@@ -40,14 +42,17 @@ class lp_uart_sml_config_class
               obis_config["scaler"]))
           end
         else
-          webserver.content_send("<p>No accounts found</p>")
+          webserver.content_send("<p>LP core not running, no OBIS table</p>")
         end
         webserver.content_send("</table><hr>")
+
+        if obis_configs != nil && size(obis_configs) > 0
 
         webserver.content_send(format("<table style='width:100%%'>"))
         webserver.content_send("<th>Index</th><th>OBIS</th><th>Unit</th><th>Scaler</th><tr>")
         webserver.content_send("<td style='width:300px'><select name='index' id='indexSelector'>")
-        for i:0..(obis_configs.size()-1)
+        # the last entry is kept as terminator (see lp_uart_sml.be)
+        for i:0..sml.max_writable_index()
           webserver.content_send(format("<option value='%i'>%i</option>", i, i))
         end
         webserver.content_send("</select></td>")
@@ -73,6 +78,7 @@ class lp_uart_sml_config_class
 
 
         webserver.content_send("<button name='store_obis_config' class='button bgrn'>Save</button>")
+        end
         webserver.content_send("</form></p>")
 
         webserver.content_send(format("<hr><table style='width:100%%'>"))
@@ -80,7 +86,7 @@ class lp_uart_sml_config_class
         var symbols = json.load('{{symbols | json}}')
         for name:symbols.keys()
           webserver.content_send(
-            format("<tr><td>%s</td><td>%s</td><td>%i</td><td>%i</td></tr>", 
+            format("<tr><td>%s</td><td>%s</td><td>%s</td><td>%s</td></tr>", 
             name, 
             symbols[name]["address"], 
             symbols[name]["type"], 
@@ -97,13 +103,13 @@ class lp_uart_sml_config_class
       if !webserver.check_privileged_access() return nil end      
       try
         if webserver.has_arg("store_obis_config")
-          # read arguments
-          var result = tasmota.cmd(format(
-            "set_obis_config %s,%s,%s,%s",
-            webserver.arg("index"),
+          # read and validate arguments (set_obis_config raises on bad input)
+          import lp_uart_sml
+          var result = lp_uart_sml.lp_uart_sml.set_obis_config(
+            int(webserver.arg("index")),
             webserver.arg("obis"),
-            webserver.arg("unit"),
-            webserver.arg("scaler")))
+            int(webserver.arg("unit")),
+            int(webserver.arg("scaler")))
           print(format("BRY: set_obis_config> '%s'", result))
           webserver.redirect("/lp_uart_sml?")
         end
