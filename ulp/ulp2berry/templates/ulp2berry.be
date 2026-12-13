@@ -9,6 +9,7 @@ var ulp2berry = module('ulp2berry')
 # and data type conversions
 class ulp2berry_class : Driver
     var ulp_sleep_time
+    var uart_error            # text of the last failed init_lp_uart(), else nil
 
     # Size of the LP/ULP memory reserved for the program in 32-bit words
     # (CONFIG_ULP_COPROC_RESERVE_MEM = 8192 bytes in Tasmota's C6 build).
@@ -38,28 +39,54 @@ class ulp2berry_class : Driver
       var pins = {'esp32c6': [4, 5], 'esp32c5': [4, 5], 'esp32p4': [15, 14]}
       var ok_pins = pins.find(arch)
       if ok_pins == nil
-        print(format("ULP: LP UART not supported on %s", arch))
+        self.uart_error = f"LP UART not supported on {arch}"
+        print(f"ULP: {self.uart_error}")
         return false
       end
       if rx != ok_pins[0] || tx != ok_pins[1]
-        print(format("ULP: LP UART on %s needs rx=%i tx=%i (got rx=%s tx=%s)", arch, ok_pins[0], ok_pins[1], rx, tx))
+        self.uart_error = f"LP UART on {arch} needs rx={ok_pins[0]} tx={ok_pins[1]} (got rx={rx} tx={tx})"
+        print(f"ULP: {self.uart_error}")
         return false
       end
       if type(baud) != 'int' || baud < 300 || baud > 115200
-        print(format("ULP: LP UART baud %s out of range 300..115200", baud))
+        self.uart_error = f"LP UART baud {baud} out of range 300..115200"
+        print(f"ULP: {self.uart_error}")
         return false
       end
       if type(config) != 'int' || (config & ~0x0800003F) != 0 || ((config & 0x30) >> 4) == 0 || (config & 0x3) == 1
-        print(format("ULP: LP UART config %s not supported", config))
+        self.uart_error = f"LP UART config {config} not supported"
+        print(f"ULP: {self.uart_error}")
         return false
       end
+      # Two firmware flavours: older builds raise a Berry error, newer ones
+      # (upstream) return an int: 0 = OK, -2 bad rx pin, -3 bad tx pin,
+      # otherwise an esp_err_t. Handle both.
+      var ret
       try
-        ULP.uart_init(rx, tx, baud, config)
+        ret = ULP.uart_init(rx, tx, baud, config)
       except .. as e, m
-        print(format("ULP: LP UART init failed: %s %s", e, m))
+        self.uart_error = f"LP UART init failed: {m} ({e})"
+        print(f"ULP: {self.uart_error}")
         return false
       end
+      if ret != nil && ret != 0
+        self.uart_error = f"LP UART init failed: {self.uart_err_name(ret)} ({ret})"
+        print(f"ULP: {self.uart_error}")
+        return false
+      end
+      self.uart_error = nil
       return true
+    end
+
+    # Text for a ULP.uart_init return code (upstream firmware)
+    static def uart_err_name(code)
+      var names = {-2: "bad rx pin", -3: "bad tx pin", -1: "ESP_FAIL",
+                   257: "ESP_ERR_NO_MEM", 258: "ESP_ERR_INVALID_ARG",
+                   259: "ESP_ERR_INVALID_STATE", 260: "ESP_ERR_INVALID_SIZE",
+                   261: "ESP_ERR_NOT_FOUND", 262: "ESP_ERR_NOT_SUPPORTED",
+                   263: "ESP_ERR_TIMEOUT"}
+      var n = names.find(code)
+      return n != nil ? n : "error"
     end
 
     # Returns the ULP binary code as a byte array
