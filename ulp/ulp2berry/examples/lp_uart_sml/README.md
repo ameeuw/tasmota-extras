@@ -66,18 +66,70 @@ and restores the table from the JSON file. "Reload LP core" on the page (or `sml
 ## Persistence: `/lp_uart_sml.json`
 
 ```json
-{"version":1,"table":[{"obis":"0100010800ff","name":"Import","unit":30,"scaler":-1}, ...]}
+{"version":2,"table":[{"obis":"0100010800ff","name":"Import","unit":30,"scaler":-1,"hist":"auto"}, ...],
+ "hist":{"interval":900,"wake":80}}
 ```
+
+(`version` 1 files, without `hist`, still load.)
 
 Every save on the page (or `sml_table <json>`) writes LP RAM (live) **and** this file. The file is used after a fresh
 load; if it's missing or invalid, the binary's defaults stay: 1.8.0 and 2.8.0 (Wh) and 16.7.0 (W), which most
 SML meters send (eHZ, AS2020, ISKRA, ...). Names only live in Berry and
 this file. `set_obis_config` writes LP RAM only and is not saved.
 
+## History: a ring in LP RAM
+
+The HP core may sleep for up to a day; the LP core keeps one **record per interval** (default 15 min) in a ring in
+LP RAM, and Berry drains it when the HP core runs.
+
+- **Columns**: each table row has a history mode: `counter`, `profile`, `off` or `auto` (counter for Wh/varh,
+  profile for W, V, A, Hz, VA/var; off otherwise). Up to 6 columns.
+  - counter: the meter's value at the interval end as a signed 32-bit delta to a 64-bit base in the ring header
+    (set from the first value; ±2³¹ raw units, e.g. ±21 GWh at 10⁻² Wh). The per-interval consumption is the
+    difference to the record before.
+  - profile: mean, min and max of all telegrams in the interval as int16 in the **row's scaler** (the meter's scaler
+    is converted; out of range: clamped to ±32767 and flagged). Choose the scaler so the range fits:
+    W with scaler 0 covers ±32.7 kW.
+- **Record**: 6-byte header (seq low byte, flags, time) + 4 B per counter + 6 B per profile column; for the AS2020
+  default (2 counters + power) 20 B. Flags: `1` time is the meter's secIndex, `2` no telegram in the interval,
+  `4` a profile value was clamped, `8` a counter had another scaler than the base (value dropped), `16` first record.
+- **Time**: the secIndex (meter seconds counter) of the last telegram in the interval, if the meter sends one,
+  else the LP timer (RC_SLOW clock, ~531 units/s, a few % off). At each drain Berry maps both to UTC: the
+  secIndex through the last telegram's secIndex and its LP time; LP times through the LP rate measured against NTP
+  between the last drain and now (`src` in the JSON: `sec`, `lp`, or `est` = from the schedule when the
+  secIndex is implausible). Intervals are aligned to UTC multiples of the interval (needs NTP at the start).
+- **Size**: the ring is 1940 B (`HIST_DATA_BYTES`): 96 records = **24 h** at 15 min with the AS2020 table,
+  64 records with the 6-column loopback demo. The 8 KB LP RAM (code, table, learn mode, ring, stack) doesn't leave
+  room for more; a longer interval stretches it (30 min = 48 h).
+- **Full ring**: the oldest record is dropped (one before the oldest stays as reference for the first delta) and
+  `overflows` counts it. With `wake` (default 80 %, 0 = off) the LP core asks the HP core to wake up once that many
+  records are unread (`ulp_lp_core_wakeup_main_processor`, repeated with every further record). That only helps if
+  the HP core sleeps with the ULP as a wake source (`ULP.sleep()`, i.e. deep sleep); while it runs, the drain handles it.
+- **Layout**: the ring header holds magic, write/read index (single producer, single consumer: LP writes `write_seq`,
+  Berry writes `read_seq`), interval, columns with their bases, overflow and wake counters, and the NTP calibration pair.
+  A new table, mode or interval restarts the ring (unread records are dropped); attaching after an HP restart keeps it.
+
+### Drain
+
+`sml_hist_drain` (or the page's "Drain now", or automatically with every new record while MQTT is connected)
+publishes the unread records with `tasmota.publish_result` (`tele/<topic>/RESULT`, or `tele/<topic>/SML_HIST` with `SetOption4 1`)
+in batches of ≤900 B and advances the read index. Without MQTT the batches go to the console/command result only.
+
+```json
+{"SML_HIST":{"iv":900,"from":0,"to":1,"left":0,"ov":0,"rec":[
+ {"seq":0,"ts":1765659799,"src":"sec","fl":17,"Import":{"v":523767.70,"d":0.01},"Export":{"v":95323.64,"d":0.00},
+  "Power":{"mean":22,"min":22,"max":23}},
+ {"seq":1,"ts":1765659900,"src":"lp","fl":2,"Import":{"v":523767.70,"d":0.00},"Export":{"v":95323.64,"d":0.00},"Power":null}]}}
+```
+
+`ts` is the interval end (UTC; `null` without NTP, then `t` carries the raw time), `v` the counter value and `d`
+the consumption in the interval (`null` when the record before is gone), `left` the records still unread after
+this batch, `ov` the overflow counter.
+
 ## Web UI: `/lp_uart_sml` (Configuration -> LP UART SML)
 
 - **OBIS table**: code (`1-0:1.8.0*255`, `1.8.0` or hex `0100010800ff`; the other form is shown below the field),
-  name, DLMS unit (dropdown, or "other" with a code), scaler 10⁻³..10³, live value and age, delete. "Add" adds
+  name, DLMS unit (dropdown, or "other" with a code), scaler 10⁻³..10³, history mode, live value and age, delete. "Add" adds
   an empty row or a preset (1.8.0/2.8.0 and tariffs, 16.7.0, 15.7.0, 36/56/76.7.0, 32/52/72.7.0, 31/51/71.7.0, 14.7.0).
   Errors (bad code, duplicates, bad names, table full) are shown before anything is written.
 - **Scaler**: SML telegrams carry their own scaler and the LP core uses the meter's. The scaler set here is what
@@ -91,6 +143,9 @@ this file. `set_obis_config` writes LP RAM only and is not saved.
 - **Diagnostics**: LP core state ("running since …, attached" or "freshly loaded"), heartbeat, LP UART pins/baud
   (and the `ULP.uart_init` error, if any), telegrams OK, CRC rejects, bad bytes, last good telegram (stale after 60 s),
   LP stack high-water mark, test/bad-CRC/garbage telegrams, reload.
+- **History**: fill level, unread records and capacity, oldest/newest timestamps, overflows, time source and
+  LP clock rate, columns, wake threshold and wake requests, last drain; interval/wake settings; "Drain now"
+  (shows the JSON).
 - **LP RAM**: a map of the 8 KB LP RAM and the regions grouped by purpose, derived from the ulp2berry symbol table;
   the raw symbols are under "Advanced".
 
@@ -109,6 +164,9 @@ unit and the OBIS code as tooltip.
 | `sml_learn` | codes seen in telegrams but not in the table |
 | `sml_diag` | LP state, counters, telegram age, stack |
 | `sml_reload` | load the LP binary again (resets LP RAM), restore the table from the JSON file |
+| `sml_hist` | history status; `sml_hist {"interval":900,"wake":80}` sets and saves interval (s) and wake threshold (%) |
+| `sml_hist_read [n]` | the next `n` (10) unread records as JSON, without draining |
+| `sml_hist_drain [n]` | publish (MQTT) or print the unread records and advance the read index |
 | `sml_test_send [ehz\|as2020\|crc\|junk]` | demo: send a test telegram on GPIO7 |
 | `get_obis_values`, `get_obis_configs`, `get_obis_config <i>`, `get_obis_value <i>` | table/values (`get_obis_values`: exact value, raw, meter scaler) |
 | `set_obis_config <i>,<obis>,<unit>,<scaler>` | set entry `i` (0..9) in LP RAM only (not saved) |
@@ -128,6 +186,8 @@ Measured high-water mark: 272 B.
 - `test/run_berry_test.sh <rendered dir>` runs the rendered Berry files natively against mocks (`test/berry/`):
   exact decimals, the AS2020 test telegram (rebuilt byte for byte, CRCs), table rewrite, attach, the page.
   It needs a native Berry (`BERRY=…/lib/libesp32/berry/berry`, `make` in Tasmota's Berry dir).
+- `test/berry/test_hist.be` (run by `run_berry_test.sh`): ring start/restart on table, mode and interval changes, and a drain
+  of a ring written by the real `main.c` (`run_host_test.sh -d ring.bin`): deltas, mean/min/max, timestamps, JSON, chunking.
 - `test/make_as2020_dummy.py capture.hex…` makes such test telegrams from real captures without the meter's identity.
 
 ## Build

@@ -16,6 +16,12 @@ import ulp2berry
 # OBIS table, the values and the counters are kept. The binary is loaded only
 # when it isn't there (power-on, new binary) or on an explicit reload.
 #
+# History: the LP core keeps one record per interval (default 15 min) in a
+# ring in LP RAM, so the HP core may sleep for about a day: counters as
+# 32-bit deltas against a base, W/V/A/Hz as mean/min/max, stamped with the
+# meter's secIndex or the LP timer. See main.c for the layout. Berry starts
+# the ring, keeps the LP timer calibrated against NTP and drains it.
+#
 # The OBIS table plus the names (names only live in Berry) are saved as JSON
 # in CONFIG_FILE. After a fresh load the table is restored from that file;
 # if the file is missing or invalid, the binary's defaults stay.
@@ -37,7 +43,14 @@ class lp_uart_sml_class : ulp2berry.ulp2berry_class
     var last_hb               # last LP heartbeat and its rate per second
     var hb_rate
     var start_note            # why the binary was (re)loaded, for the UI
-    var as_state              # AS2020 test telegram: [secIndex, import raw, 0.1 W*s remainder]
+    var as_state              # AS2020 test telegram state (next_as2020)
+    var hist_interval         # history interval in s (config)
+    var hist_wake             # wake the HP at this fill level in % (0: never)
+    var lt_rate               # LP time units per s measured in this session (real) or nil
+    var lt_ref                # [millis, LP time] at driver start, for lt_rate
+    var hist_note             # why the ring was (re)started last, for the UI
+    var drained_w             # write_seq at the last automatic drain
+    var last_drain            # summary of the last drain, for the UI
 
     # LP UART settings (fixed pins on the C6/C5, see init_lp_uart)
     static UART_RX = 4
@@ -66,7 +79,28 @@ class lp_uart_sml_class : ulp2berry.ulp2berry_class
     static LOAD_STAMP_ADDR = {{symbols.ulp_lp_load_stamp.address}}
     static VERSION_ADDR = {{symbols.ulp_lp_sml_version.address}}
     static STACK_TOP_ADDR = {{symbols.ulp___stack_top.address}}
+    static STACK_FLOOR_ADDR = {{symbols.ulp_lp_stack_floor.address}}
+    static SEC_LT_ADDR = {{symbols.ulp_sml_sec_lt.address}}
+    static HIST_MODE_ADDR = {{symbols.ulp_obis_hist_mode.address}}  # uint8 per entry
+    static HIST_ADDR = {{symbols.ulp_hist.address}}          # struct Hist (main.c)
     static LP_VERSION = 0x534D4C03      # lp_sml_version in main.c ("SML" + 3)
+
+    # History ring header (word offsets in struct Hist, main.c)
+    static HIST_MAGIC = 0x48495331      # "HIS1", layout 1
+    static H_MAGIC = 0  static H_WRITE = 1  static H_DROP = 2  static H_OVF = 3
+    static H_EPOCH = 4  static H_GEOM = 5  static H_NOW = 6  static H_NEXT = 7
+    static H_FLAGS = 8  static H_WAKES = 9  static H_READ = 10  static H_CMD = 11
+    static H_IV_LT = 12  static H_FIRST = 13  static H_WAKE_AT = 14  static H_CAL_UTC = 15
+    static H_CAL_LT = 16  static H_IV_S = 17  static H_COLS = 18  static H_DATA = 42
+    static HIST_COLS = 6  static HIST_COL_WORDS = 4  static HIST_REC_HDR = 6
+    static HIST_MODES = ["auto", "off", "counter", "profile"]   # obis_hist_mode values
+    static LT_NOMINAL = 531.25          # LP time units/s: 136 kHz RC_SLOW / 256 (C6)
+    static HF_SEC = 0x01  static HF_NODATA = 0x02  static HF_SAT = 0x04  static HF_SCALER = 0x08  static HF_FIRST = 0x10
+    static NO_I32 = 0x80000000          # counter: no value
+    static NO_I16 = -32768              # profile: no data
+    static MQTT_CHUNK = 900             # max JSON bytes per MQTT message (MQTT_MAX_PACKET_SIZE 1200)
+    static DEFAULT_INTERVAL = 900
+    static DEFAULT_WAKE = 80
     static LEARN_ENTRY_WORDS = 4        # sizeof(LearnEntry) = 16 bytes
     static OBIS_CONFIG_WORDS = 2       # sizeof(MeterConfig) = 8 bytes
     # .vector/.text/.rodata end where the first .data variable (obis_configs)
@@ -111,6 +145,8 @@ class lp_uart_sml_class : ulp2berry.ulp2berry_class
       self.names = {}
       self.entry_ms = []
       self.attach_ms = tasmota.millis()
+      self.hist_interval = self.DEFAULT_INTERVAL
+      self.hist_wake = self.DEFAULT_WAKE
       var present = self.lp_binary_present()
       if present && self.lp_core_alive()
         # same binary already running: keep it, keep its RAM
@@ -125,6 +161,14 @@ class lp_uart_sml_class : ulp2berry.ulp2berry_class
       self.last_fc = self.get_frame_count()
       self.last_hb = self.lp_running ? self.get_int(self.HEARTBEAT_ADDR) : 0
       self.hb_rate = nil
+      if self.lp_running
+        self.lt_ref = [tasmota.millis(), self.lt_now()]
+        if self.hist_restart_needed()
+          self.hist_start(self.lp_state == "attached" ? "layout or settings differ from the JSON file" : "fresh load")
+        else
+          self.hist_note = "kept (attached)"
+        end
+      end
     end
 
     # The LP main loop increments lp_heartbeat on every pass
@@ -160,6 +204,11 @@ class lp_uart_sml_class : ulp2berry.ulp2berry_class
       var ok = self.start_lp()
       self.attach_ms = tasmota.millis()
       self.last_fc = self.get_frame_count()
+      if ok
+        self.lt_ref = [tasmota.millis(), self.lt_now()]
+        self.lt_rate = nil
+        self.hist_start("reload")
+      end
       return ok
     end
 
@@ -450,7 +499,7 @@ class lp_uart_sml_class : ulp2berry.ulp2berry_class
         var hex = string.tolower(c["obis"])
         var name = self.names.find(hex)
         if name == nil name = self.default_name(hex) end
-        t.push({"index": i, "obis": hex, "name": name, "unit": c["unit"], "scaler": c["scaler"]})
+        t.push({"index": i, "obis": hex, "name": name, "unit": c["unit"], "scaler": c["scaler"], "hist": self.hist_mode(i)})
       end
       return t
     end
@@ -506,6 +555,12 @@ class lp_uart_sml_class : ulp2berry.ulp2berry_class
         if type(scaler) != 'int' || scaler < -9 || scaler > 9
           errors.push(f"row {row}: scaler must be -9..9")
         end
+        var hm = e.find("hist", "auto")
+        if hm == nil || hm == "" hm = "auto" end
+        if self.HIST_MODES.find(hm) == nil
+          errors.push(f"row {row}: history mode '{hm}' must be one of auto, off, counter, profile")
+          hm = "auto"
+        end
         var name = e.find("name")
         if name == nil || name == "" name = self.default_name(hex) end
         name = str(name)
@@ -521,7 +576,7 @@ class lp_uart_sml_class : ulp2berry.ulp2berry_class
           errors.push(f"row {row}: name '{name}' is already used in row {seen_names[name]}")
         end
         seen_names[name] = row
-        out.push({"obis": hex, "name": name, "unit": unit, "scaler": scaler})
+        out.push({"obis": hex, "name": name, "unit": unit, "scaler": scaler, "hist": hm})
       end
       return [out, errors]
     end
@@ -557,12 +612,35 @@ class lp_uart_sml_class : ulp2berry.ulp2berry_class
         var e = entries[0]
         self.set_obis_config(0, e["obis"], e["unit"], e["scaler"])   # enables the table again
       end
+      # history modes, one byte per entry (used at the next ring start)
+      var m = bytes(-12)
+      for k:0..size(entries)-1
+        m[k] = self.HIST_MODES.find(entries[k].find("hist", "auto"))
+      end
+      for k:0..2 self.set_int(m.geti(k * 4, 4), self.HIST_MODE_ADDR + k) end
       self.names = {}
       self.entry_ms = []
       for e:entries
         self.names[e["obis"]] = e["name"]
         self.entry_ms.push(old_ms.find(e["obis"]))
       end
+    end
+
+    # History mode name of table entry i (from LP RAM)
+    def hist_mode(i)
+      var w = self.get_int(self.HIST_MODE_ADDR + i / 4)
+      var b = bytes(-4)
+      b.seti(0, w, 4)
+      var m = b[i % 4]
+      return m < size(self.HIST_MODES) ? self.HIST_MODES[m] : "off"
+    end
+
+    # "counter", "profile" or "off" for a mode and a DLMS unit (same rule as mode_of() in main.c)
+    static def effective_mode(mode, unit)
+      if mode != "auto" return mode end
+      if [30, 32, 31].find(unit) != nil return "counter" end
+      if [27, 29, 28, 35, 33, 44].find(unit) != nil return "profile" end
+      return "off"
     end
 
     # Validate, write to LP RAM (live) and save the JSON file.
@@ -577,18 +655,20 @@ class lp_uart_sml_class : ulp2berry.ulp2berry_class
         if err != nil return [err] end
         self.config_source = self.CONFIG_FILE + " (saved)"
       end
+      if self.hist_restart_needed() self.hist_start("table or history modes changed") end
       return []
     end
 
     def save_config(entries)
       import json
       var t = []
+      if entries == nil entries = self.get_table() end
       for e:entries
-        t.push({"obis": e["obis"], "name": e["name"], "unit": e["unit"], "scaler": e["scaler"]})
+        t.push({"obis": e["obis"], "name": e["name"], "unit": e["unit"], "scaler": e["scaler"], "hist": e.find("hist", "auto")})
       end
       try
         var f = open(self.CONFIG_FILE, "w")
-        f.write(json.dump({"version": 1, "table": t}))
+        f.write(json.dump({"version": 2, "table": t, "hist": {"interval": self.hist_interval, "wake": self.hist_wake}}))
         f.close()
       except .. as e, m
         return f"saving {self.CONFIG_FILE} failed: {m}"
@@ -615,6 +695,15 @@ class lp_uart_sml_class : ulp2berry.ulp2berry_class
       end
       var r = self.validate_table(j["table"])
       if size(r[1]) > 0 return [nil, r[1][0]] end
+      # version 2: history settings (version 1 files keep the defaults)
+      var h = j.find("hist")
+      if isinstance(h, map)
+        var e = self.check_hist_cfg(h.find("interval", self.DEFAULT_INTERVAL), h.find("wake", self.DEFAULT_WAKE))
+        if e == nil
+          self.hist_interval = int(h.find("interval", self.DEFAULT_INTERVAL))
+          self.hist_wake = int(h.find("wake", self.DEFAULT_WAKE))
+        end
+      end
       return [r[0], nil]
     end
 
@@ -660,6 +749,455 @@ class lp_uart_sml_class : ulp2berry.ulp2berry_class
       var hb = self.get_int(self.HEARTBEAT_ADDR)
       self.hb_rate = hb - self.last_hb
       self.last_hb = hb
+      self.hist_calibrate()
+      self.hist_auto_drain()
+    end
+
+    #####################################################################
+    # History ring: start, LP timer calibration, status
+    #####################################################################
+
+    def hget(w) return self.get_int(self.HIST_ADDR + w) end
+    def hset(v, w) self.set_int(v, self.HIST_ADDR + w) end
+    def lt_now() return self.hget(self.H_NOW) end
+
+    # Columns the ring should have for the current table: [[obis hex, "counter"|"profile"], ...]
+    def hist_layout()
+      var l = []
+      for e:self.get_table()
+        var m = self.effective_mode(e["hist"], e["unit"])
+        if m != "off" && size(l) < self.HIST_COLS l.push([e["obis"], m]) end
+      end
+      return l
+    end
+
+    # Columns the running ring has (set by the LP core at START)
+    def hist_cols()
+      import string
+      var g = self.hget(self.H_GEOM)
+      var nc = (g >> 24) & 0xff
+      var cols = []
+      for c:0..nc-1
+        var a = self.H_COLS + c * self.HIST_COL_WORDS
+        var b = bytes(-8)
+        b.seti(0, self.hget(a), 4)
+        b.seti(4, self.hget(a + 1), 4)
+        cols.push({"obis": string.tolower(b[0..5].tohex()), "mode": b[6] == 2 ? "counter" : "profile", "scaler": b.geti(7, 1),
+                   "base": [self.hget(a + 2), self.hget(a + 3)]})
+      end
+      return cols
+    end
+
+    def hist_running()
+      return self.lp_running && self.hget(self.H_MAGIC) == self.HIST_MAGIC && (self.hget(self.H_FLAGS) & 1)
+    end
+
+    # True if the ring isn't running or doesn't match the table, the modes or the interval
+    def hist_restart_needed()
+      import string
+      if !self.lp_running return false end
+      var want = self.hist_layout()
+      if size(want) == 0 return self.hist_running() end      # nothing to record: stop it
+      if !self.hist_running() return true end
+      if self.hget(self.H_IV_S) != self.hist_interval return true end
+      var have = self.hist_cols()
+      if size(have) != size(want) return true end
+      for i:0..size(want)-1
+        if string.tolower(have[i]["obis"]) != want[i][0] || have[i]["mode"] != want[i][1] return true end
+      end
+      return false
+    end
+
+    # LP time units per second. Best: NTP over the span since the calibration
+    # point kept in LP RAM (survives HP restarts and sleep); else measured in
+    # this session; else nominal.
+    def lt_per_s()
+      var utc = tasmota.rtc()["utc"]
+      var cu = self.hget(self.H_CAL_UTC)
+      if utc > 1600000000 && cu > 1600000000 && utc - cu >= 600
+        var r = real(self.lt_now() - self.hget(self.H_CAL_LT)) / (utc - cu)
+        if r > 0.5 && r < 100000 return r end
+      end
+      if self.lt_rate != nil return self.lt_rate end
+      return self.LT_NOMINAL
+    end
+
+    # Called every second: in-session rate, the NTP calibration point, interval_lt
+    def hist_calibrate()
+      if self.lt_ref == nil return end
+      var ms = tasmota.millis()
+      var dms = ms - self.lt_ref[0]
+      if dms >= 30000
+        var r = real(self.lt_now() - self.lt_ref[1]) * 1000.0 / dms
+        if r > 50 && r < 5000 self.lt_rate = r end
+      end
+      var utc = tasmota.rtc()["utc"]
+      if utc < 1600000000 return end
+      var cu = self.hget(self.H_CAL_UTC)
+      if cu < 1600000000 || cu > utc
+        self.hset(utc, self.H_CAL_UTC)
+        self.hset(self.lt_now(), self.H_CAL_LT)
+      end
+      # keep the interval at hist_interval seconds as the rate estimate improves
+      if self.hist_running() && (utc % 60) == 0
+        var want = int(self.hist_interval * self.lt_per_s() + 0.5)
+        var cur = self.hget(self.H_IV_LT)
+        if want > 0 && (want - cur > cur / 500 || cur - want > cur / 500)
+          self.hset(want, self.H_IV_LT)
+        end
+      end
+    end
+
+    # (Re)start the ring with the current table and modes. Unread records are lost.
+    def hist_start(why)
+      if !self.lp_running return false end
+      var rate = self.lt_per_s()
+      var iv = self.hist_interval
+      self.hset(int(iv * rate + 0.5), self.H_IV_LT)
+      self.hset(iv, self.H_IV_S)
+      self.hset(0, self.H_WAKE_AT)
+      # first interval ends on a multiple of the interval in UTC (e.g. :00, :15, ...)
+      var utc = tasmota.rtc()["utc"]
+      var first = 0
+      if utc > 1600000000
+        var left = iv - utc % iv
+        if left < 10 left += iv end
+        first = (self.lt_now() + int(left * rate)) & 0xffffffff
+        if first == 0 first = 1 end
+      end
+      self.hset(first, self.H_FIRST)
+      var cmd = size(self.hist_layout()) > 0 ? 1 : 2
+      self.hset(cmd, self.H_CMD)
+      var n = 0
+      while self.hget(self.H_CMD) != 0 && n < 50
+        tasmota.delay(2)
+        n += 1
+      end
+      if self.hget(self.H_CMD) != 0
+        self.hist_note = "LP core did not take the start command"
+        return false
+      end
+      self.hset(0, self.H_FIRST)
+      self.set_wake_at()
+      self.hist_note = why
+      var what = cmd == 1 ? "started" : "stopped"
+      print(f"LPSML: history {what} ({why}), interval {iv} s")
+      return true
+    end
+
+    def hist_geom()
+      var g = self.hget(self.H_GEOM)
+      return {"slots": g & 0xffff, "rec_bytes": (g >> 16) & 0xff, "cols": (g >> 24) & 0xff}
+    end
+
+    def set_wake_at()
+      var cap = self.hist_geom()["slots"] - 1
+      var at = self.hist_wake > 0 ? (cap * self.hist_wake + 99) / 100 : 0
+      if at > cap at = cap end
+      self.hset(at, self.H_WAKE_AT)
+    end
+
+    static def check_hist_cfg(interval, wake)
+      if type(interval) != 'int' || interval < 10 || interval > 86400 return "interval must be 10..86400 s" end
+      if type(wake) != 'int' || wake < 0 || wake > 100 return "wake must be 0 (off) .. 100 %" end
+      return nil
+    end
+
+    # Change interval/wake level, save them; a new interval restarts the ring
+    def set_hist_cfg(interval, wake)
+      if interval == nil interval = self.hist_interval end
+      if wake == nil wake = self.hist_wake end
+      var e = self.check_hist_cfg(interval, wake)
+      if e != nil return e end
+      self.hist_interval = interval
+      self.hist_wake = wake
+      e = self.save_config(nil)
+      if e != nil return e end
+      if self.hist_restart_needed()
+        self.hist_start("interval changed")
+      else
+        self.set_wake_at()
+      end
+      return nil
+    end
+
+    # Unread records: [oldest seq, count]
+    def hist_unread()
+      var w = self.hget(self.H_WRITE)
+      var oldest = self.hget(self.H_READ)
+      var drop = self.hget(self.H_DROP)
+      if drop - oldest > 0 oldest = drop end
+      return [oldest, w - oldest]
+    end
+
+    def hist_status()
+      if !self.lp_running || self.hget(self.H_MAGIC) != self.HIST_MAGIC return {"running": false} end
+      var g = self.hist_geom()
+      var u = self.hist_unread()
+      var cap = g["slots"] - 1
+      var cols = []
+      for c:self.hist_cols()
+        var n = self.names.find(c["obis"])
+        cols.push({"name": n != nil ? n : self.default_name(c["obis"]), "obis": c["obis"], "mode": c["mode"], "scaler": c["scaler"]})
+      end
+      var rate = self.lt_per_s()
+      var next = self.hget(self.H_NEXT) - self.lt_now()
+      # oldest/newest unread record: only their 6-byte headers are read
+      var span = [nil, nil]
+      if u[1] > 0 && g["slots"] > 1
+        var c = self.ts_ctx()
+        var k = 0
+        for seq:[u[0], u[0] + u[1] - 1]
+          var off = (seq % g["slots"]) * g["rec_bytes"]
+          var b = self.read_words(self.HIST_ADDR + self.H_DATA + off / 4, 3)
+          var o = off % 4
+          span[k] = self.rec_ts(c, seq, b[o + 1], b.get(o + 2, 4))[0]
+          k += 1
+        end
+      end
+      return {"oldest": span[0], "newest": span[1], "last_drain": self.last_drain,"running": self.hist_running() ? true : false, "interval": self.hget(self.H_IV_S), "wake_pct": self.hist_wake,
+              "wake_at": self.hget(self.H_WAKE_AT), "wakes": self.hget(self.H_WAKES),
+              "records": u[1], "cap": cap, "fill": cap > 0 ? u[1] * 100 / cap : 0,
+              "written": self.hget(self.H_WRITE), "overflows": self.hget(self.H_OVF), "epoch": self.hget(self.H_EPOCH),
+              "rec_bytes": g["rec_bytes"], "cols": cols, "next_s": int(next / rate),
+              "lt_rate": rate, "time": (self.get_int(self.SEC_FLAGS_ADDR) & 1) ? "secIndex" : "LP timer",
+              "note": self.hist_note}
+    end
+
+    #####################################################################
+    # History drain: decode records, timestamps, JSON, MQTT
+    #####################################################################
+
+    def read_words(w, n)
+      var b = bytes(-4 * n)
+      for i:0..n-1 b.seti(i * 4, self.get_int(w + i), 4) end
+      return b
+    end
+
+    # Time context for the timestamps of this drain
+    def ts_ctx()
+      var utc = tasmota.rtc()["utc"]
+      return {"utc": utc > 1600000000 ? utc : nil, "now": self.lt_now(), "rate": self.lt_per_s(),
+              "sec_ok": (self.get_int(self.SEC_FLAGS_ADDR) & 2) != 0, "sec": self.get_int(self.SEC_INDEX_ADDR),
+              "sec_lt": self.get_int(self.SEC_LT_ADDR), "next": self.hget(self.H_NEXT),
+              "iv_lt": self.hget(self.H_IV_LT), "iv": self.hget(self.H_IV_S), "w": self.hget(self.H_WRITE)}
+    end
+
+    # UTC of a record and how it was found: [ts, "sec"|"lp"|"est"], ts nil without NTP.
+    # sec: the record's secIndex, mapped through the last secIndex and its LP time;
+    # lp: the record's LP time; est: from the schedule (secIndex implausible,
+    # e.g. another meter's)
+    static def rec_ts(c, seq, fl, t)
+      if c["utc"] == nil return [nil, (fl & 1) ? "sec" : "lp"] end
+      var utc = c["utc"]
+      var rate = c["rate"]
+      if fl & 1
+        if c["sec_ok"]
+          var ts = utc - int((c["now"] - c["sec_lt"]) / rate + 0.5) - (c["sec"] - t)
+          var oldest = utc - (c["w"] - seq + 2) * c["iv"] * 2 - 60
+          if ts <= utc + 5 && ts >= oldest return [ts, "sec"] end
+        end
+        var end_lt = c["next"] - (c["w"] - seq) * c["iv_lt"]
+        return [utc - int((c["now"] - end_lt) / rate + 0.5), "est"]
+      end
+      return [utc - int((c["now"] - t) / rate + 0.5), "lp"]
+    end
+
+    # Decode up to max_n unread records (oldest first) without advancing.
+    # Each: {"seq","fl","t","ts","src","v":[per column: counter [abs str|nil, delta str|nil],
+    # profile [mean, min, max] strs|nil]}
+    def hist_read(max_n)
+      var out = {"recs": [], "cols": [], "left": 0, "next": nil}
+      if !self.lp_running || self.hget(self.H_MAGIC) != self.HIST_MAGIC return out end
+      var g = self.hist_geom()
+      var slots = g["slots"]
+      var rb = g["rec_bytes"]
+      if slots < 2 return out end
+      var cols = self.hist_cols()
+      var units = {}
+      for e:self.get_table() units[e["obis"]] = e["unit"] end
+      for c:cols
+        var n = self.names.find(c["obis"])
+        c["name"] = n != nil ? n : self.default_name(c["obis"])
+        c["unit"] = units.find(c["obis"], 0)
+      end
+      out["cols"] = cols
+      var u = self.hist_unread()
+      var oldest = u[0]
+      var n = u[1]
+      if max_n != nil && n > max_n n = max_n end
+      out["left"] = u[1] - n
+      out["next"] = oldest + n
+      if n <= 0 return out end
+      var c = self.ts_ctx()
+      var data = self.read_words(self.HIST_ADDR + self.H_DATA, (slots * rb + 3) / 4)
+      var w2 = self.hget(self.H_WRITE)                 # records <= w2 - slots may be torn
+      var prev = nil                                     # counter deltas of the record before
+      if oldest == 0
+        prev = []
+        for col:cols prev.push(0) end                   # interval 0 starts at the base
+      elif oldest - 1 > w2 - slots
+        var r = self.decode_rec(data, oldest - 1, slots, rb, cols)
+        if r != nil prev = r[1] end
+      end
+      for s:oldest..oldest+n-1
+        var r = (s > w2 - slots) ? self.decode_rec(data, s, slots, rb, cols) : nil
+        if r == nil
+          prev = nil
+          continue
+        end
+        var vals = []
+        for k:0..size(cols)-1
+          var col = cols[k]
+          var x = r[1][k]
+          if col["mode"] == "counter"
+            if x == nil
+              vals.push(nil)
+            else
+              # absolute = base + delta (int64), per-interval = delta - previous delta
+              var abs = self.add64(col["base"][0], col["base"][1], x)
+              var d = (prev != nil && prev[k] != nil) ? self.dec64(x - prev[k], (x - prev[k]) < 0 ? -1 : 0, col["scaler"]) : nil
+              vals.push([self.dec64(abs[0], abs[1], col["scaler"]), d])
+            end
+          else
+            vals.push(x == nil ? nil : [self.dec64(x[0], x[0] < 0 ? -1 : 0, col["scaler"]),
+                                        self.dec64(x[1], x[1] < 0 ? -1 : 0, col["scaler"]),
+                                        self.dec64(x[2], x[2] < 0 ? -1 : 0, col["scaler"])])
+          end
+        end
+        var ts = self.rec_ts(c, s, r[0][0], r[0][1])
+        out["recs"].push({"seq": s, "fl": r[0][0], "t": r[0][1], "ts": ts[0], "src": ts[1], "v": vals})
+        prev = r[1]
+      end
+      return out
+    end
+
+    # One record: [[flags, t], [per column: counter int|nil, profile [mean,min,max]|nil]],
+    # nil if the slot holds another seq (overwritten)
+    def decode_rec(data, seq, slots, rb, cols)
+      var off = (seq % slots) * rb
+      if data[off] != (seq & 0xff) return nil end
+      var fl = data[off + 1]
+      var t = data.get(off + 2, 4)
+      var p = off + self.HIST_REC_HDR
+      var v = []
+      for col:cols
+        if col["mode"] == "counter"
+          var x = data.geti(p, 4)
+          v.push(x == self.NO_I32 ? nil : x)
+          p += 4
+        else
+          var m = data.geti(p, 2)
+          v.push(m == self.NO_I16 ? nil : [m, data.geti(p + 2, 2), data.geti(p + 4, 2)])
+          p += 6
+        end
+      end
+      return [[fl, t], v]
+    end
+
+    # int64 (hi:lo) + int32 -> [lo, hi]
+    static def add64(lo, hi, d)
+      var l0 = (lo & 0xffff) + (d & 0xffff)
+      var l1 = ((lo >> 16) & 0xffff) + ((d >> 16) & 0xffff) + (l0 >> 16)
+      var nlo = (l0 & 0xffff) | ((l1 & 0xffff) << 16)
+      return [nlo, hi + (l1 >> 16) + (d < 0 ? -1 : 0)]
+    end
+
+    # JSON of one record: {"seq":..,"ts":..,"src":..,"fl":..,"<name>":{"v":..,"d":..}|{"mean":..,"min":..,"max":..}}
+    static def rec_json(r, cols)
+      var ts = r["ts"] == nil ? "null" : str(r["ts"])
+      var p = ['"seq":' + str(r["seq"]), '"ts":' + ts, '"src":"' + r["src"] + '"', '"fl":' + str(r["fl"])]
+      if r["ts"] == nil p.push('"t":' + str(r["t"])) end
+      for k:0..size(cols)-1
+        var x = r["v"][k]
+        var n = '"' + cols[k]["name"] + '":'
+        if x == nil
+          p.push(n + 'null')
+        elif cols[k]["mode"] == "counter"
+          p.push(n + '{"v":' + x[0] + ',"d":' + (x[1] == nil ? "null" : x[1]) + '}')
+        else
+          p.push(n + '{"mean":' + x[0] + ',"min":' + x[1] + ',"max":' + x[2] + '}')
+        end
+      end
+      return "{" + p.concat(",") + "}"
+    end
+
+    # The records as JSON messages of at most `limit` bytes:
+    # {"SML_HIST":{"iv":900,"from":seq,"to":seq,"left":n,"ov":k,"rec":[...]}}
+    def hist_json(r, limit)
+      var msgs = []
+      var len = 0
+      var iv = self.hget(self.H_IV_S)
+      var ov = self.hget(self.H_OVF)
+      var recs = []
+      for x:r["recs"] recs.push(self.rec_json(x, r["cols"])) end
+      var groups = []
+      var g = []
+      for i:0..size(recs)-1
+        if size(g) > 0 && len + size(recs[i]) + 1 > limit
+          groups.push(g)
+          g = []
+          len = 0
+        end
+        g.push(i)
+        len += size(recs[i]) + 1
+      end
+      if size(g) > 0 groups.push(g) end
+      var left = r["left"]
+      for gi:0..size(groups)-1
+        var idx = groups[gi]
+        var after = left
+        for gj:gi+1..size(groups)-1 after += size(groups[gj]) end
+        var body = []
+        for i:idx body.push(recs[i]) end
+        msgs.push('{"SML_HIST":{"iv":' + str(iv) + ',"from":' + str(r["recs"][idx[0]]["seq"]) + ',"to":' + str(r["recs"][idx[-1]]["seq"]) +
+                  ',"left":' + str(after) + ',"ov":' + str(ov) + ',"rec":[' + body.concat(",") + ']}}')
+      end
+      return msgs
+    end
+
+    static def mqtt_up()
+      try
+        import mqtt
+        return mqtt.connected()
+      except ..
+        return false
+      end
+    end
+
+    # Drain: read up to max_n unread records, publish them (MQTT) or print them
+    # (console), advance the read index. Returns {"records","published","messages","json"}
+    def hist_drain(max_n)
+      var r = self.hist_read(max_n)
+      var msgs = self.hist_json(r, self.MQTT_CHUNK)
+      var mq = self.mqtt_up()
+      for m:msgs
+        if mq
+          tasmota.publish_result(m, "SML_HIST")
+        else
+          print("LPSML: " + m)
+        end
+      end
+      if r["next"] != nil self.hset(r["next"], self.H_READ) end
+      # rotate the calibration point: the next drain (e.g. after a day of
+      # HP sleep) measures the LP timer over the whole time in between
+      var utc = tasmota.rtc()["utc"]
+      if utc > 1600000000 && utc - self.hget(self.H_CAL_UTC) >= 3600
+        self.hset(utc, self.H_CAL_UTC)
+        self.hset(self.lt_now(), self.H_CAL_LT)
+      end
+      self.drained_w = self.hget(self.H_WRITE)
+      self.last_drain = {"utc": utc, "records": size(r["recs"]), "published": mq, "messages": size(msgs)}
+      return {"records": size(r["recs"]), "published": mq, "messages": size(msgs), "left": r["left"], "json": msgs}
+    end
+
+    # With MQTT up: publish every new record
+    def hist_auto_drain()
+      if !self.hist_running() || !self.mqtt_up() return end
+      var w = self.hget(self.H_WRITE)
+      if w == self.drained_w return end
+      if self.hist_unread()[1] > 0 self.hist_drain(200) end
+      self.drained_w = w
     end
 
     # seconds since entry `index` was last in a good telegram, or nil
@@ -723,30 +1261,18 @@ class lp_uart_sml_class : ulp2berry.ulp2berry_class
       return r
     end
 
-    # LP stack: free region below __stack_top and its high-water mark. The
-    # stack starts zero-filled after ULP.load, so the lowest non-zero word
-    # above the static data marks the deepest use since load. The static
-    # data ends a few words after the last exported variable (not exported
-    # itself), so that end is approximate.
+    # LP stack: the region between the end of the static data (lp_stack_floor)
+    # and __stack_top, and its high-water mark: main() paints the region with
+    # "STAK" at load, so the lowest word that isn't the paint any more marks
+    # the deepest use since load.
     def stack_info()
-      var last = 0
-      for a:[self.OBIS_CONFIGS_ADDR + self.OBIS_CONFIGS_WORDS, self.OBIS_RAW_ADDR + 2 * self.num_configs(),
-             self.SEC_INDEX_ADDR + 1, self.SEC_FLAGS_ADDR + 1,
-             self.FRAME_COUNT_ADDR + 1, self.UNEXPECTED_COUNT_ADDR + 1, self.UNEXPECTED_TOTAL_ADDR + 1,
-             self.CRC_ERROR_ADDR + 1, self.SEEN_MASK_ADDR + 1, self.SCALERS_ADDR + 3,
-             self.LEARN_ADDR + self.LEARN_WORDS, self.LEARN_VALID_ADDR + 1, self.HEARTBEAT_ADDR + 1,
-             self.LOAD_STAMP_ADDR + 1]
-        if a > last last = a end
-      end
-      var bottom = last + 8                 # skip the few unexported statics
+      var floor = self.get_int(self.STACK_FLOOR_ADDR)
       var top = self.STACK_TOP_ADDR
-      var used = 0
-      if self.lp_running
-        var w = bottom
-        while w < top && self.get_int(w) == 0 w += 1 end
-        used = (top - w) * 4
-      end
-      return {"region": (top - last) * 4, "peak": used}
+      if floor == 0 || !self.lp_running return {"region": 0, "peak": 0} end
+      var w = (floor - 0x50000000) / 4
+      var region = (top - w) * 4
+      while w < top && self.get_int(w) == 0x5354414B w += 1 end
+      return {"region": region, "peak": (top - w) * 4}
     end
 
     # seconds since the last good telegram seen since load/attach, or nil
@@ -981,6 +1507,40 @@ if tasmota
   tasmota.add_cmd('sml_diag', lp_uart_sml_cmd_wrap(def (payload, payload_json)
     import json
     return json.dump({"sml_diag": lp_uart_sml.lp_uart_sml.diagnostics()})
+  end))
+
+  # sml_hist -> history ring status
+  # sml_hist {"interval":900,"wake":80} -> set interval (s) / wake level (%, 0 = off) and save
+  tasmota.add_cmd('sml_hist', lp_uart_sml_cmd_wrap(def (payload, payload_json)
+    import json
+    var sml = lp_uart_sml.lp_uart_sml
+    if size(payload) > 0
+      if type(payload_json) != 'instance' raise "value_error", 'expected {"interval":<s>,"wake":<%>}' end
+      var e = sml.set_hist_cfg(payload_json.find("interval"), payload_json.find("wake"))
+      if e != nil raise "value_error", e end
+    end
+    return json.dump({"sml_hist": sml.hist_status()})
+  end))
+
+  # sml_hist_read [n] -> up to n (default 10) unread records as JSON, the read index stays
+  tasmota.add_cmd('sml_hist_read', lp_uart_sml_cmd_wrap(def (payload, payload_json)
+    var sml = lp_uart_sml.lp_uart_sml
+    var n = size(payload) ? int(payload) : 10
+    var r = sml.hist_read(n)
+    var m = sml.hist_json(r, 1000000)
+    return size(m) ? m[0] : '{"SML_HIST":{"rec":[],"left":' + str(r["left"]) + '}}'
+  end))
+
+  # sml_hist_drain [n] -> publish up to n (default all) unread records on
+  # tele/<topic>/SML_HIST (MQTT) or print them (no MQTT), advance the read index
+  tasmota.add_cmd('sml_hist_drain', lp_uart_sml_cmd_wrap(def (payload, payload_json)
+    import json
+    var sml = lp_uart_sml.lp_uart_sml
+    var r = sml.hist_drain(size(payload) ? int(payload) : 1000)
+    var recs = []
+    for m:r["json"] recs.push(m) end
+    return '{"sml_hist_drain":{"records":' + str(r["records"]) + ',"published":' + (r["published"] ? "true" : "false") +
+           ',"messages":' + str(r["messages"]) + ',"left":' + str(r["left"]) + '},"batches":[' + recs.concat(",") + ']}'
   end))
 
   # sml_learn -> codes seen in telegrams that aren't in the table

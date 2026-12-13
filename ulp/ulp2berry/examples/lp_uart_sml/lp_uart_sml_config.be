@@ -54,7 +54,8 @@ class lp_uart_sml_config_class
       v.push(f"\"{e['obis']}\":[{sml.value_str(i)},{json.dump(age)},{msc}]")
     end
     webserver.content_open(200, "application/json")
-    webserver.content_send('{"v":{' + v.concat(",") + '},"d":' + json.dump(sml.diagnostics()) + ',"l":' + json.dump(sml.get_learned()) + '}')
+    webserver.content_send('{"v":{' + v.concat(",") + '},"d":' + json.dump(sml.diagnostics()) + ',"l":' + json.dump(sml.get_learned()) +
+                           ',"h":' + json.dump(sml.hist_status()) + '}')
     webserver.content_close()
   end
 
@@ -66,6 +67,7 @@ class lp_uart_sml_config_class
   end
 
   # POST /lp_uart_sml: a=save&t=<json table> | a=test&k=[ehz|as2020|crc|junk] | a=reload
+  #                    | a=hist&i=<interval s>&w=<wake %> | a=drain
   def post_lp_uart_sml()
     if !webserver.check_privileged_access() return nil end
     import json
@@ -85,6 +87,19 @@ class lp_uart_sml_config_class
         var k = webserver.arg("k")
         var n = sml.send_test(k)
         self.send_json({"ok": true, "bytes": n, "kind": size(k) ? k : "ehz"})
+      elif a == "hist"
+        var e = sml.set_hist_cfg(int(webserver.arg("i")), int(webserver.arg("w")))
+        if e != nil
+          self.send_json({"ok": false, "err": [e]})
+        else
+          self.send_json({"ok": true})
+        end
+      elif a == "drain"
+        var r = sml.hist_drain(1000)
+        webserver.content_open(200, "application/json")
+        webserver.content_send('{"ok":true,"records":' + str(r["records"]) + ',"published":' + (r["published"] ? "true" : "false") +
+                               ',"messages":' + str(r["messages"]) + ',"json":[' + r["json"].concat(",") + ']}')
+        webserver.content_close()
       elif a == "reload"
         var ok = sml.reload_lp()
         if ok
