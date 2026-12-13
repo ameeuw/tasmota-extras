@@ -27,6 +27,7 @@ check(L.uvarint(bytes(), 300, 0).tohex() == "AC02" && L.uvarint(bytes(), 0, 1).t
 check(L.nvarint(bytes(), nil).tohex() == "00" && L.nvarint(bytes(), -1).tohex() == "02" && L.nvarint(bytes(), 1).tohex() == "03", "nvarint")
 
 # the day ring
+C.LT_NOMINAL = 1.0   # the host test's LP time unit is 1 s (rate bounds are nominal/2..2x)
 var f2 = open(global._DAY, "rb") var img = f2.readbytes() f2.close()
 for i:0..img.size()/4-1 ULP.mem[H + i] = img.geti(i * 4, 4) end
 var f3 = open(global._DAY + ".json") var meta = json.load(f3.read()) f3.close()

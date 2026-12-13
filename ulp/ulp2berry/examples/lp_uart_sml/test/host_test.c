@@ -415,6 +415,29 @@ static Telegram as2020_mk(const Telegram *t, uint32_t sec, int64_t imp, int pw)
     return o;
 }
 
+/* Berry moves the interval end onto the UTC grid through first_end_lt */
+static void test_align(void)
+{
+    memset(obis_hist_mode, 0, sizeof obis_hist_mode);
+    hist.interval_lt = 100;
+    hist.first_end_lt = 0;
+    hist.cmd = HCMD_START;
+    at(5000);
+    CHECK(hist.next_end_lt == 5100, "start without first end: now + interval");
+    hist.first_end_lt = 5130;
+    at(5010);
+    CHECK(hist.next_end_lt == 5130 && hist.first_end_lt == 0, "end moved ahead, word cleared");
+    hist.first_end_lt = 5000;
+    at(5020);
+    CHECK(hist.next_end_lt == 5130 && hist.first_end_lt == 0, "end in the past ignored, word cleared");
+    hist.first_end_lt = 5020 + 250;
+    at(5020);
+    CHECK(hist.next_end_lt == 5130, "end more than 2 intervals ahead ignored");
+    uint32_t w = hist.write_seq;
+    at(5130);
+    CHECK(hist.write_seq == w + 1 && hist.next_end_lt == 5230, "closes at the moved end");
+}
+
 /* A small known ring for the Berry drain test (test/berry/test_hist.be):
  * 1 LP time unit = 1 s, interval 100. rec0: AS2020 x3 (1.8.0 +0.01 Wh,
  * power 22.4/22.1/22.5 W), rec1: no telegram, rec2: AS2020 #1 again (values),
@@ -515,6 +538,7 @@ int main(int argc, char **argv)
         parse_one(&tg[i]);
     printf("== history ring\n");
     test_history();
+    test_align();
     if (dump)
         dump_scenario(dump);
     if (day)

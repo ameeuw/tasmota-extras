@@ -94,10 +94,12 @@ LP RAM, and Berry drains it when the HP core runs.
   default (2 counters + power) 20 B. Flags: `1` time is the meter's secIndex, `2` no telegram in the interval,
   `4` a profile value was clamped, `8` a counter had another scaler than the base (value dropped), `16` first record.
 - **Time**: the secIndex (meter seconds counter) of the last telegram in the interval, if the meter sends one,
-  else the LP timer (RC_SLOW clock, ~531 units/s, a few % off). At each drain Berry maps both to UTC: the
+  else the LP timer (RC_SLOW clock, nominally 531.25 units/s; 578 measured on a C6, i.e. 9 % off). At each drain Berry maps both to UTC: the
   secIndex through the last telegram's secIndex and its LP time; LP times through the LP rate measured against NTP
   between the last drain and now (`src` in the JSON: `sec`, `lp`, or `est` = from the schedule when the
-  secIndex is implausible). Intervals are aligned to UTC multiples of the interval (needs NTP at the start).
+  secIndex is implausible). Intervals end on UTC multiples of the interval: Berry measures the LP clock against
+  NTP, corrects the interval length and moves the current interval's end back onto the grid when it drifts
+  (`first_end_lt`, applied once by the LP core); `ts` is then the exact interval end.
 - **Size**: the ring is 1940 B (`HIST_DATA_BYTES`): 96 records = **24 h** at 15 min with the AS2020 table,
   64 records with the 6-column loopback demo. The 8 KB LP RAM (code, table, learn mode, ring, stack) doesn't leave
   room for more; a longer interval stretches it (30 min = 48 h).
@@ -105,6 +107,9 @@ LP RAM, and Berry drains it when the HP core runs.
   `overflows` counts it. With `wake` (default 80 %, 0 = off) the LP core asks the HP core to wake up once that many
   records are unread (`ulp_lp_core_wakeup_main_processor`, repeated with every further record). That only helps if
   the HP core sleeps with the ULP as a wake source (`ULP.sleep()`, i.e. deep sleep); while it runs, the drain handles it.
+- **Start**: after a load the LP core only starts with its first wake-up (`ULP.wake_period`, 5 s), so the ring is
+  started from `every_second` once the heartbeat moves; the status shows "waiting for the LP core" until then.
+  `wakes` counts since the load, `overflows` since the ring start.
 - **Layout**: the ring header holds magic, write/read index (single producer, single consumer: LP writes `write_seq`,
   Berry writes `read_seq`), interval, columns with their bases, overflow and wake counters, and the NTP calibration pair.
   A new table, mode or interval restarts the ring (unread records are dropped); attaching after an HP restart keeps it.
@@ -113,7 +118,9 @@ LP RAM, and Berry drains it when the HP core runs.
 
 `sml_hist_drain` (or the page's "Drain now", or automatically with every new record while MQTT is connected)
 publishes the unread records with `tasmota.publish_result` (`tele/<topic>/RESULT`, or `tele/<topic>/SML_HIST` with `SetOption4 1`)
-in batches of ≤900 B and advances the read index. Without MQTT the batches go to the console/command result only.
+in batches of ≤900 B and advances the read index. Without MQTT the batches go to the console only, in batches of
+≤600 B (Tasmota cuts log lines at ~700 chars); the command answers with a summary. The page's "Drain now" shows
+the JSON.
 
 ```json
 {"SML_HIST":{"iv":900,"from":0,"to":1,"left":0,"ov":0,"rec":[
@@ -210,9 +217,20 @@ unit and the OBIS code as tooltip.
 
 ## LP RAM
 
-8192 B (`CONFIG_ULP_COPROC_RESERVE_MEM`). Learn mode adds 128 B ring + 20 B counters/masks + 12 B scalers and ~0.5 KB code;
-the static image ends at 0x50001C4C, which leaves 932 B for the stack (the read buffer in `main` was cut from 256 to 64 B).
-Measured high-water mark: 272 B.
+8192 B (`CONFIG_ULP_COPROC_RESERVE_MEM`; Tasmota's `ULP.get_mem`/`set_mem` reach words 0..2047, so a larger reserve
+wouldn't help without a firmware change). Layout of this build:
+
+| | bytes |
+|---|---|
+| code + rodata (`-Os -flto -msave-restore`, LP UART FIFO read directly, no newlib) | 4560 |
+| OBIS table, raw values, scalers, modes, counters, learn ring (128 B), parser state | ~700 |
+| history ring: header 168 B + data 1940 B | 2108 |
+| stack (`end` .. `__stack_top` 0x50001FF0) | 604 |
+
+The variables Berry uses are marked `LP_SHARED` (`used, externally_visible`) so LTO keeps their symbols and
+never assumes it sees all their accesses. The LP core paints the stack area at start; Berry reports the
+high-water mark (`sml_diag` `stack_peak`): 160 B measured on a C6 while parsing telegrams and closing intervals,
+which leaves ~440 B. `HIST_DATA_BYTES` sets the ring size.
 
 ## Tests (host)
 

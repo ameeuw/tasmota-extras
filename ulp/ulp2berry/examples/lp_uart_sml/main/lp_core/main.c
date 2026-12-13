@@ -179,7 +179,7 @@ typedef struct
     uint32_t read_seq;     /* 10 next record Berry will read (LP: 0 at START) */
     uint32_t cmd;          /* 11 HCMD_*, cleared by the LP core */
     uint32_t interval_lt;  /* 12 interval length in LP time */
-    uint32_t first_end_lt; /* 13 end of the first interval after START (0: now + interval) */
+    uint32_t first_end_lt; /* 13 Berry: end of the current interval (UTC grid), applied once if ahead, then 0 */
     uint32_t wake_at;      /* 14 wake the HP at this many unread records (0: never) */
     uint32_t cal_utc;      /* 15 Berry's scratch: last LP time calibration (UTC s) */
     uint32_t cal_lt;       /* 16 ... and the LP time then */
@@ -415,7 +415,7 @@ static void hist_start(uint32_t now)
     ival_reset(HF_FIRST);
     if (hist.interval_lt != 0 && nc != 0)
     {
-        hist.next_end_lt = hist.first_end_lt ? hist.first_end_lt : now + hist.interval_lt;
+        hist.next_end_lt = now + hist.interval_lt; /* see first_end_lt in hist_poll */
         hist.flags |= HFL_RUNNING;
     }
 }
@@ -583,6 +583,17 @@ static void hist_poll(uint32_t now)
             hist.flags &= ~HFL_RUNNING;
         }
         hist.cmd = 0;
+    }
+    /* Berry moves the current interval's end onto the UTC grid (at START and
+     * as its NTP calibration of the LP clock improves) */
+    uint32_t fe = hist.first_end_lt;
+    if (fe != 0)
+    {
+        if ((fe - now - 1u) < hist.interval_lt * 2u)
+        {
+            hist.next_end_lt = fe;
+        }
+        hist.first_end_lt = 0;
     }
     if ((hist.flags & HFL_RUNNING) && (int32_t)(now - hist.next_end_lt) >= 0)
     {

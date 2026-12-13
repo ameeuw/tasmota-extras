@@ -44,6 +44,7 @@ check(sml.set_hist_cfg(nil, 0) == nil && sml.hist_status()["epoch"] == 4 && ULP.
 check(sml.set_hist_cfg(5, nil) != nil, "interval 5 s rejected")
 
 # 3. drain a ring made by main.c (host_test -d): 1 LP unit = 1 s
+C.LT_NOMINAL = 1.0   # the host test's LP time unit is 1 s (rate bounds are nominal/2..2x)
 var f2 = open(global._RING, "rb") var img = f2.readbytes() f2.close()
 for i:0..img.size()/4-1 ULP.mem[H + i] = img.geti(i * 4, 4) end
 var f3 = open(global._RING + ".json") var meta = json.load(f3.read()) f3.close()

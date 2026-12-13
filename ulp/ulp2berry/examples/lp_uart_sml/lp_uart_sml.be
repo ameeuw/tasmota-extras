@@ -49,6 +49,9 @@ class lp_uart_sml_class : ulp2berry.ulp2berry_class
     var lt_rate               # LP time units per s measured in this session (real) or nil
     var lt_ref                # [millis, LP time] at driver start, for lt_rate
     var hist_note             # why the ring was (re)started last, for the UI
+    var hist_pending          # [why, cmd, interval, millis] until the LP core takes the command
+    var hist_deferred         # why, while hist_start() waits for the LP core to run
+    var hist_aligns           # times the interval end was moved back onto the UTC grid
     var drained_w             # write_seq at the last automatic drain
     var last_drain            # summary of the last drain, for the UI
 
@@ -99,6 +102,7 @@ class lp_uart_sml_class : ulp2berry.ulp2berry_class
     static NO_I32 = 0x80000000          # counter: no value
     static NO_I16 = -32768              # profile: no data
     static MQTT_CHUNK = 900             # max JSON bytes per MQTT message (MQTT_MAX_PACKET_SIZE 1200)
+    static LOG_CHUNK = 500              # ... per console line (Tasmota cuts log lines at ~700 chars)
     static DEFAULT_INTERVAL = 900
     static DEFAULT_WAKE = 80
     static LEARN_ENTRY_WORDS = 4        # sizeof(LearnEntry) = 16 bytes
@@ -167,6 +171,7 @@ class lp_uart_sml_class : ulp2berry.ulp2berry_class
           self.hist_start(self.lp_state == "attached" ? "layout or settings differ from the JSON file" : "fresh load")
         else
           self.hist_note = "kept (attached)"
+          self.set_wake_at()
         end
       end
     end
@@ -749,6 +754,8 @@ class lp_uart_sml_class : ulp2berry.ulp2berry_class
       var hb = self.get_int(self.HEARTBEAT_ADDR)
       self.hb_rate = hb - self.last_hb
       self.last_hb = hb
+      if self.hist_deferred != nil self.hist_start(self.hist_deferred) end
+      self.hist_start_done()
       self.hist_calibrate()
       self.hist_auto_drain()
     end
@@ -816,7 +823,7 @@ class lp_uart_sml_class : ulp2berry.ulp2berry_class
       var cu = self.hget(self.H_CAL_UTC)
       if utc > 1600000000 && cu > 1600000000 && utc - cu >= 600
         var r = real(self.lt_now() - self.hget(self.H_CAL_LT)) / (utc - cu)
-        if r > 0.5 && r < 100000 return r end
+        if r > self.LT_NOMINAL / 2 && r < self.LT_NOMINAL * 2 return r end
       end
       if self.lt_rate != nil return self.lt_rate end
       return self.LT_NOMINAL
@@ -824,26 +831,51 @@ class lp_uart_sml_class : ulp2berry.ulp2berry_class
 
     # Called every second: in-session rate, the NTP calibration point, interval_lt
     def hist_calibrate()
-      if self.lt_ref == nil return end
+      # the reference for the in-session rate needs the LP core running (its LP
+      # time is 0 until its first wake-up after a load)
+      if self.lt_ref == nil || self.lt_ref[1] == 0
+        if !self.lp_running || self.lt_now() == 0 return end
+        self.lt_ref = [tasmota.millis(), self.lt_now()]
+        return
+      end
       var ms = tasmota.millis()
       var dms = ms - self.lt_ref[0]
       if dms >= 30000
         var r = real(self.lt_now() - self.lt_ref[1]) * 1000.0 / dms
-        if r > 50 && r < 5000 self.lt_rate = r end
+        if r > self.LT_NOMINAL / 2 && r < self.LT_NOMINAL * 2 self.lt_rate = r end
       end
       var utc = tasmota.rtc()["utc"]
       if utc < 1600000000 return end
       var cu = self.hget(self.H_CAL_UTC)
-      if cu < 1600000000 || cu > utc
+      var bad = cu < 1600000000 || cu > utc || self.hget(self.H_CAL_LT) == 0
+      if !bad && utc - cu >= 600
+        var r = real(self.lt_now() - self.hget(self.H_CAL_LT)) / (utc - cu)
+        bad = r <= self.LT_NOMINAL / 2 || r >= self.LT_NOMINAL * 2
+      end
+      if bad
         self.hset(utc, self.H_CAL_UTC)
         self.hset(self.lt_now(), self.H_CAL_LT)
       end
-      # keep the interval at hist_interval seconds as the rate estimate improves
+      # keep the interval at hist_interval seconds as the rate estimate improves,
+      # and its end on the UTC grid (multiples of the interval)
       if self.hist_running() && (utc % 60) == 0
-        var want = int(self.hist_interval * self.lt_per_s() + 0.5)
+        var rate = self.lt_per_s()
+        var want = int(self.hist_interval * rate + 0.5)
         var cur = self.hget(self.H_IV_LT)
         if want > 0 && (want - cur > cur / 500 || cur - want > cur / 500)
           self.hset(want, self.H_IV_LT)
+        end
+        var iv = self.hget(self.H_IV_S)
+        var now = self.lt_now()
+        if iv > 0 && self.hget(self.H_FIRST) == 0
+          var nx = utc + int((self.hget(self.H_NEXT) - now) / rate + 0.5)    # next end, UTC
+          var target = ((nx + iv / 2) / iv) * iv
+          if target - utc > iv target = ((utc + 3 + iv - 1) / iv) * iv end   # too far out: the next grid point
+          var err = nx - target
+          if (err >= 2 || err <= -2) && target - utc >= 3
+            self.hset(now + int((target - utc) * rate + 0.5), self.H_FIRST)
+            self.hist_aligns = self.hist_aligns == nil ? 1 : self.hist_aligns + 1
+          end
         end
       end
     end
@@ -851,38 +883,61 @@ class lp_uart_sml_class : ulp2berry.ulp2berry_class
     # (Re)start the ring with the current table and modes. Unread records are lost.
     def hist_start(why)
       if !self.lp_running return false end
+      # right after ULP.run the LP core only starts with its first wake-up
+      # (ULP.wake_period, 5 s) and its LP time isn't known yet: start the ring
+      # from every_second() once it runs
+      var hb = self.get_int(self.HEARTBEAT_ADDR)
+      tasmota.delay(1)
+      if self.get_int(self.HEARTBEAT_ADDR) == hb
+        self.hist_deferred = why
+        self.hist_note = "waiting for the LP core"
+        return true
+      end
+      self.hist_deferred = nil
       var rate = self.lt_per_s()
       var iv = self.hist_interval
       self.hset(int(iv * rate + 0.5), self.H_IV_LT)
       self.hset(iv, self.H_IV_S)
       self.hset(0, self.H_WAKE_AT)
-      # first interval ends on a multiple of the interval in UTC (e.g. :00, :15, ...)
-      var utc = tasmota.rtc()["utc"]
-      var first = 0
-      if utc > 1600000000
-        var left = iv - utc % iv
-        if left < 10 left += iv end
-        first = (self.lt_now() + int(left * rate)) & 0xffffffff
-        if first == 0 first = 1 end
-      end
-      self.hset(first, self.H_FIRST)
+      self.hset(0, self.H_FIRST)
       var cmd = size(self.hist_layout()) > 0 ? 1 : 2
       self.hset(cmd, self.H_CMD)
+      self.hist_pending = [why, cmd, iv, tasmota.millis()]
       var n = 0
       while self.hget(self.H_CMD) != 0 && n < 50
         tasmota.delay(2)
         n += 1
       end
-      if self.hget(self.H_CMD) != 0
-        self.hist_note = "LP core did not take the start command"
-        return false
-      end
-      self.hset(0, self.H_FIRST)
-      self.set_wake_at()
-      self.hist_note = why
-      var what = cmd == 1 ? "started" : "stopped"
-      print(f"LPSML: history {what} ({why}), interval {iv} s")
+      self.hist_note = "waiting for the LP core"
+      self.hist_start_done()
       return true
+    end
+
+    # The LP core took the start/stop command: finish hist_start()
+    def hist_start_done()
+      var p = self.hist_pending
+      if p == nil || self.hget(self.H_CMD) != 0
+        if p != nil && tasmota.millis() - p[3] > 15000
+          self.hist_note = "the LP core did not take the start command"
+          self.hist_pending = nil
+        end
+        return
+      end
+      self.hist_pending = nil
+      # first interval ends on a multiple of the interval in UTC (e.g. :00, :15, ...);
+      # written after the START, which would override it
+      var utc = tasmota.rtc()["utc"]
+      if p[1] == 1 && utc > 1600000000
+        var iv = p[2]
+        var left = iv - utc % iv
+        if left < 10 left += iv end
+        var first = (self.lt_now() + int(left * self.lt_per_s())) & 0xffffffff
+        self.hset(first == 0 ? 1 : first, self.H_FIRST)
+      end
+      self.set_wake_at()
+      self.hist_note = p[0]
+      var what = p[1] == 1 ? "started" : "stopped"
+      print(f"LPSML: history {what} ({p[0]}), interval {p[2]} s")
     end
 
     def hist_geom()
@@ -955,7 +1010,7 @@ class lp_uart_sml_class : ulp2berry.ulp2berry_class
           k += 1
         end
       end
-      return {"oldest": span[0], "newest": span[1], "last_drain": self.last_drain,"running": self.hist_running() ? true : false, "interval": self.hget(self.H_IV_S), "wake_pct": self.hist_wake,
+      return {"oldest": span[0], "newest": span[1], "last_drain": self.last_drain, "aligns": self.hist_aligns, "running": self.hist_running() ? true : false, "interval": self.hget(self.H_IV_S), "wake_pct": self.hist_wake,
               "wake_at": self.hget(self.H_WAKE_AT), "wakes": self.hget(self.H_WAKES),
               "records": u[1], "cap": cap, "fill": cap > 0 ? u[1] * 100 / cap : 0,
               "written": self.hget(self.H_WRITE), "overflows": self.hget(self.H_OVF), "epoch": self.hget(self.H_EPOCH),
@@ -1194,8 +1249,8 @@ class lp_uart_sml_class : ulp2berry.ulp2berry_class
     # (console), advance the read index. Returns {"records","published","messages","json"}
     def hist_drain(max_n)
       var r = self.hist_read(max_n)
-      var msgs = self.hist_json(r, self.MQTT_CHUNK)
       var mq = self.mqtt_up()
+      var msgs = self.hist_json(r, mq ? self.MQTT_CHUNK : self.LOG_CHUNK)
       for m:msgs
         if mq
           tasmota.publish_result(m, "SML_HIST")
@@ -1562,10 +1617,9 @@ if tasmota
     import json
     var sml = lp_uart_sml.lp_uart_sml
     var r = sml.hist_drain(size(payload) ? int(payload) : 1000)
-    var recs = []
-    for m:r["json"] recs.push(m) end
+    # the batches went to MQTT or the console: a command response can't hold them
     return '{"sml_hist_drain":{"records":' + str(r["records"]) + ',"published":' + (r["published"] ? "true" : "false") +
-           ',"messages":' + str(r["messages"]) + ',"left":' + str(r["left"]) + '},"batches":[' + recs.concat(",") + ']}'
+           ',"messages":' + str(r["messages"]) + ',"left":' + str(r["left"]) + '}}'
   end))
 
   # sml_lora [hour|day] [max bytes] -> LoRaWAN payloads (hex) for the unread
