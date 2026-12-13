@@ -619,6 +619,8 @@ import global
 if global.contains("ferraris") && global.ferraris != nil
   log("FER: already loaded (from '" + str(global.ferraris.wd) + "'), skipping " + tasmota.wd + "ferraris.be", 2)
 else
-  ferraris = Ferraris(tasmota.wd)
-  load(ferraris.file("ferraris_ui.be"))
+  # Tasmota runs Berry in strict mode: a new global can't be created by plain assignment
+  # inside a block, so set it through the global module
+  global.ferraris = Ferraris(tasmota.wd)
+  load(global.ferraris.file("ferraris_ui.be"))
 end
