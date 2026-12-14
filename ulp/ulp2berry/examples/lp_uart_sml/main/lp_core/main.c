@@ -15,10 +15,10 @@
 #endif
 #include "sml.h"
 
-/* Layout/protocol version of the Berry <-> LP interface ("SML" + 3).
+/* Layout/protocol version of the Berry <-> LP interface ("SML" + 4).
  * Berry checks it (plus the code itself) before attaching to a running core.
- * 3: raw int64 values, history ring, secIndex. */
-#define LP_SML_VERSION 0x534D4C03u
+ * 3: raw int64 values, history ring, secIndex. 4: + RX inversion. */
+#define LP_SML_VERSION 0x534D4C04u
 /* Variables the HP core reads or writes (ulp_* symbols): visible outside the
  * LTO unit, so they keep their symbols and the compiler never assumes it sees
  * every access (the HP core writes obis_configs, obis_hist_mode, hist.cmd, ...) */
@@ -39,6 +39,15 @@ LP_SHARED volatile uint32_t lp_load_stamp = 0;
  * paints the free stack with LP_STACK_PAINT; Berry finds the high-water mark. */
 LP_SHARED uint32_t lp_stack_floor = 0;
 #define LP_STACK_PAINT 0x5354414Bu /* "STAK" */
+
+/* RX signal inversion (many IR read heads drive TX inverted). Berry writes
+ * lp_uart_invert (bit 0 = invert RX); the main loop compares it with the
+ * LP UART's rxd_inv bit and sets the bit when they differ, so it can change
+ * at any time and is re-applied after the HP side re-inits the UART
+ * (lp_core_uart_init has no inversion option). lp_uart_inv_state = the
+ * rxd_inv bit as read back from the register (bit 8: seen by the LP core). */
+LP_SHARED uint32_t lp_uart_invert = 0;
+LP_SHARED uint32_t lp_uart_inv_state = 0;
 
 LP_SHARED uint32_t sml_unexpected_count = 0;   /* bad bytes since the last good telegram */
 LP_SHARED uint32_t sml_unexpected_total = 0;   /* bad bytes since load */
@@ -675,6 +684,19 @@ static void process_byte(uint8_t b)
 }
 
 #ifndef LP_SML_HOST_TEST
+static void uart_inv_poll(void)
+{
+    uint32_t want = lp_uart_invert & 1u;
+    if (LP_UART.conf0_sync.rxd_inv != want)
+    {
+        /* What uart_ll_inverse_signal() does for RXD only: that helper also
+         * rewrites the other 9 inversion bits and costs ~180 B more LP RAM */
+        LP_UART.conf0_sync.rxd_inv = want;
+        uart_ll_update(&LP_UART);
+    }
+    lp_uart_inv_state = 0x100u | LP_UART.conf0_sync.rxd_inv;
+}
+
 int main(void)
 {
     extern uint32_t end; /* linker: end of .bss */
@@ -694,6 +716,7 @@ int main(void)
         BARRIER();
         lp_heartbeat++;
         hist_poll(lp_time());
+        uart_inv_poll();
         /* Read the LP UART RX FIFO (16 bytes, ~16 ms at 9600 Bd) directly:
          * lp_core_uart_read_bytes() and its HAL take ~700 B of LP RAM. The
          * HP side configured the UART (ULP.uart_init). An overflow only costs

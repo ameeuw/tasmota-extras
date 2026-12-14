@@ -22,6 +22,13 @@ a seconds counter, +1 per telegram on the AS2020) and records whether the last t
 
 The LP UART pins are fixed (IOMUX); the driver rejects any other pin. **9600 baud, 8N1** (the usual SML setting).
 
+**Inverted read heads.** Some IR read heads drive their TX inverted (idle low). Then the LP core sees only bad
+bytes and no telegrams, and `sml_diag` shows a `hint`. Tick **invert RX** on the page (Diagnostics, LP UART row) or
+send `sml_invert 1`. `ULP.uart_init` and the IDF LP UART config have no inversion option, so Berry writes the flag
+to LP RAM (`lp_uart_invert`) and the LP core sets the LP UART's `rxd_inv` bit on its next loop pass (and again
+whenever the HP side re-inits the UART). It applies live, without a reload: the table, the values and the history
+ring stay, and the parser resyncs on the next telegram. The setting is saved in the JSON file.
+
 ### Loopback demo without a meter
 
 `sml_test_send` (or "Send eHZ telegram" on the page) opens an HP serial port with TX on **GPIO7**
@@ -55,7 +62,7 @@ The LP core is meant to run the same binary the whole time. LP RAM and the LP co
 (verified on a C6: `Restart 1` and a panic, `Restart -1`; not verified: watchdog reset, OTA), so on every (re)load
 the driver first checks LP RAM:
 
-1. the version word `lp_sml_version` (`0x534D4C03`),
+1. the version word `lp_sml_version` (`0x534D4C04`),
 2. the code itself (`.vector/.text/.rodata`, everything below `obis_configs`) against the embedded binary,
 3. the heartbeat `lp_heartbeat`, which the LP main loop increments, must move.
 
@@ -67,10 +74,10 @@ and restores the table from the JSON file. "Reload LP core" on the page (or `sml
 
 ```json
 {"version":2,"table":[{"obis":"0100010800ff","name":"Import","unit":30,"scaler":-1,"hist":"auto"}, ...],
- "hist":{"interval":900,"wake":80}}
+ "hist":{"interval":900,"wake":80},"uart":{"invert":false}}
 ```
 
-(`version` 1 files, without `hist`, still load.)
+(`version` 1 files, without `hist`, still load. Without `uart`, the invert flag in LP RAM is kept, 0 after a load.)
 
 Every save on the page (or `sml_table <json>`) writes LP RAM (live) **and** this file. The file is used after a fresh
 load; if it's missing or invalid, the binary's defaults stay: 1.8.0 and 2.8.0 (Wh) and 16.7.0 (W), which most
@@ -205,7 +212,8 @@ unit and the OBIS code as tooltip.
 |---|---|
 | `sml_table` | table with names; `sml_table [{"obis":"1.8.0","name":"Import","unit":30,"scaler":-1},...]` validates, writes and saves |
 | `sml_learn` | codes seen in telegrams but not in the table |
-| `sml_diag` | LP state, counters, telegram age, stack |
+| `sml_diag` | LP state, counters, telegram age, stack, RX invert (`invert` = setting, `invert_hw` = bit read back by the LP core), `hint` |
+| `sml_invert [0\|1]` | show or set (live, saved) the RX inversion |
 | `sml_reload` | load the LP binary again (resets LP RAM), restore the table from the JSON file |
 | `sml_hist` | history status; `sml_hist {"interval":900,"wake":80}` sets and saves interval (s) and wake threshold (%) |
 | `sml_hist_read [n]` | the next `n` (10) unread records as JSON, without draining |
@@ -222,15 +230,15 @@ wouldn't help without a firmware change). Layout of this build:
 
 | | bytes |
 |---|---|
-| code + rodata (`-Os -flto -msave-restore`, LP UART FIFO read directly, no newlib) | 4560 |
+| code + rodata (`-Os -flto -msave-restore`, LP UART FIFO read directly, no newlib; everything below `obis_configs`) | 4876 |
 | OBIS table, raw values, scalers, modes, counters, learn ring (128 B), parser state | ~700 |
 | history ring: header 168 B + data 1940 B | 2108 |
-| stack (`end` .. `__stack_top` 0x50001FF0) | 604 |
+| stack (`end` .. `__stack_top` 0x50001FF0) | 508 |
 
 The variables Berry uses are marked `LP_SHARED` (`used, externally_visible`) so LTO keeps their symbols and
 never assumes it sees all their accesses. The LP core paints the stack area at start; Berry reports the
 high-water mark (`sml_diag` `stack_peak`): 160 B measured on a C6 while parsing telegrams and closing intervals,
-which leaves ~440 B. `HIST_DATA_BYTES` sets the ring size.
+which leaves ~350 B. `HIST_DATA_BYTES` sets the ring size.
 
 ## Tests (host)
 

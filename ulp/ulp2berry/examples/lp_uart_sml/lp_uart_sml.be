@@ -5,7 +5,7 @@ import ulp2berry
 # LP UART SML reader
 #
 # The LP core reads SML telegrams from the LP UART (RX = GPIO4 on ESP32-C6,
-# 9600 8N1) and stores the values of the configured OBIS codes in LP RAM as
+# 9600 8N1, RX optionally inverted) and stores the values of the configured OBIS codes in LP RAM as
 # raw integers (int64) plus the meter's scaler, so nothing is lost to float
 # rounding (0.01 Wh on a 500 kWh counter). This driver presents them scaled.
 # Berry reads/writes the OBIS table and the values through ULP.get_mem/set_mem.
@@ -54,6 +54,7 @@ class lp_uart_sml_class : ulp2berry.ulp2berry_class
     var hist_aligns           # times the interval end was moved back onto the UTC grid
     var drained_w             # write_seq at the last automatic drain
     var last_drain            # summary of the last drain, for the UI
+    var uart_invert           # invert the RX signal (config; nil: not in the file, keep LP RAM's)
 
     # LP UART settings (fixed pins on the C6/C5, see init_lp_uart)
     static UART_RX = 4
@@ -86,7 +87,10 @@ class lp_uart_sml_class : ulp2berry.ulp2berry_class
     static SEC_LT_ADDR = {{symbols.ulp_sml_sec_lt.address}}
     static HIST_MODE_ADDR = {{symbols.ulp_obis_hist_mode.address}}  # uint8 per entry
     static HIST_ADDR = {{symbols.ulp_hist.address}}          # struct Hist (main.c)
-    static LP_VERSION = 0x534D4C03      # lp_sml_version in main.c ("SML" + 3)
+    static INVERT_ADDR = {{symbols.ulp_lp_uart_invert.address}}       # Berry: bit 0 = invert RX
+    static INV_STATE_ADDR = {{symbols.ulp_lp_uart_inv_state.address}} # LP: rxd_inv bit read back | 0x100
+    static HINT_BAD = 1000              # bad bytes without a telegram before the diag suggests the invert option
+    static LP_VERSION = 0x534D4C04      # lp_sml_version in main.c ("SML" + 4)
 
     # History ring header (word offsets in struct Hist, main.c)
     static HIST_MAGIC = 0x48495331      # "HIS1", layout 1
@@ -162,6 +166,7 @@ class lp_uart_sml_class : ulp2berry.ulp2berry_class
         self.start_note = present ? "binary in LP RAM but the LP core was stopped" : "binary not in LP RAM (power-on or new binary)"
         self.start_lp()
       end
+      self.apply_invert()
       self.last_fc = self.get_frame_count()
       self.last_hb = self.lp_running ? self.get_int(self.HEARTBEAT_ADDR) : 0
       self.hb_rate = nil
@@ -203,10 +208,50 @@ class lp_uart_sml_class : ulp2berry.ulp2berry_class
       return true
     end
 
+    # RX inversion: write the configured flag to LP RAM; the LP core sets the
+    # LP UART's rxd_inv bit on its next loop pass (also after a re-init of
+    # the UART). Without a setting in the JSON file, LP RAM's value is kept.
+    def apply_invert()
+      if !self.lp_running return end
+      if self.uart_invert == nil
+        self.uart_invert = (self.get_int(self.INVERT_ADDR) & 1) != 0
+      end
+      self.set_int(self.uart_invert ? 1 : 0, self.INVERT_ADDR)
+    end
+
+    # Change the RX inversion at runtime and save it. The table, the values
+    # and the history ring stay; the parser resyncs on the next telegram.
+    def set_invert(v)
+      if type(v) == 'string'
+        import string
+        var l = string.tolower(v)
+        if l == "1" || l == "on" || l == "true" v = true
+        elif l == "0" || l == "off" || l == "false" v = false
+        else return f"invert: expected 0/1/on/off/true/false, got '{v}'"
+        end
+      elif type(v) == 'int'
+        v = v != 0
+      elif type(v) != 'bool'
+        return "invert: expected a boolean"
+      end
+      if !self.lp_running return "LP core is not running" end
+      self.uart_invert = v
+      self.set_int(v ? 1 : 0, self.INVERT_ADDR)
+      return self.save_config(nil)
+    end
+
+    # rxd_inv as the LP core last read it from the LP UART (nil: not yet)
+    def invert_hw()
+      if !self.lp_running return nil end
+      var s = self.get_int(self.INV_STATE_ADDR)
+      return (s & 0x100) ? (s & 1) != 0 : nil
+    end
+
     # Explicit reload (UI/command): restarts the LP program and resets its RAM
     def reload_lp()
       self.start_note = "reload requested"
       var ok = self.start_lp()
+      self.apply_invert()
       self.attach_ms = tasmota.millis()
       self.last_fc = self.get_frame_count()
       if ok
@@ -673,7 +718,8 @@ class lp_uart_sml_class : ulp2berry.ulp2berry_class
       end
       try
         var f = open(self.CONFIG_FILE, "w")
-        f.write(json.dump({"version": 2, "table": t, "hist": {"interval": self.hist_interval, "wake": self.hist_wake}}))
+        f.write(json.dump({"version": 2, "table": t, "hist": {"interval": self.hist_interval, "wake": self.hist_wake},
+                           "uart": {"invert": self.uart_invert ? true : false}}))
         f.close()
       except .. as e, m
         return f"saving {self.CONFIG_FILE} failed: {m}"
@@ -697,6 +743,11 @@ class lp_uart_sml_class : ulp2berry.ulp2berry_class
       var j = json.load(s)
       if !isinstance(j, map) || !isinstance(j.find("table"), list)
         return [nil, "invalid JSON"]
+      end
+      # optional: LP UART settings (files without it keep LP RAM's invert flag)
+      var u = j.find("uart")
+      if isinstance(u, map) && u.contains("invert")
+        self.uart_invert = u["invert"] ? true : false
       end
       var r = self.validate_table(j["table"])
       if size(r[1]) > 0 return [nil, r[1][0]] end
@@ -1361,6 +1412,15 @@ class lp_uart_sml_class : ulp2berry.ulp2berry_class
       return (tasmota.millis() - self.last_frame_ms) / 1000
     end
 
+    # Many bad bytes and no good telegram for a while: the line carries data
+    # the parser can't sync to, most often a read head with inverted output
+    def rx_hint(age)
+      if !self.lp_running || (age != nil && age <= self.STALE_S) return nil end
+      if self.get_unexpected_count() < self.HINT_BAD return nil end
+      return self.uart_invert ? "many bad bytes, no telegrams: try invert off, check the baud rate"
+                              : "many bad bytes, no telegrams: try invert (inverted read head?)"
+    end
+
     def diagnostics()
       var age = self.frame_age()
       var run = self.lp_running
@@ -1371,6 +1431,9 @@ class lp_uart_sml_class : ulp2berry.ulp2berry_class
         "note": self.start_note,
         "uart_error": self.uart_error,
         "rx": self.UART_RX, "tx": self.UART_TX, "baud": self.UART_BAUD,
+        "invert": self.uart_invert ? true : false,
+        "invert_hw": self.invert_hw(),
+        "hint": self.rx_hint(age),
         "frames": self.get_frame_count(),
         "bad_bytes": run ? self.get_unexpected_count() : 0,
         "bad_total": run ? self.get_int(self.UNEXPECTED_TOTAL_ADDR) : 0,
@@ -1644,6 +1707,17 @@ if tasmota
   end))
 
   # sml_learn -> codes seen in telegrams that aren't in the table
+  # sml_invert [0|1|on|off]: show or set the LP UART RX inversion (saved)
+  tasmota.add_cmd('sml_invert', lp_uart_sml_cmd_wrap(def (payload, payload_json)
+    import json
+    var sml = lp_uart_sml.lp_uart_sml
+    if size(payload) > 0
+      var e = sml.set_invert(payload)
+      if e != nil raise "value_error", e end
+    end
+    return json.dump({"sml_invert": {"invert": sml.uart_invert ? true : false, "invert_hw": sml.invert_hw()}})
+  end))
+
   tasmota.add_cmd('sml_learn', lp_uart_sml_cmd_wrap(def (payload, payload_json)
     import json
     return json.dump({"sml_learn": lp_uart_sml.lp_uart_sml.get_learned()})

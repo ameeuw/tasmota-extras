@@ -66,6 +66,26 @@ check(sml.value_str(2) == "0", "cleared slot is 0")
 var sml2 = C()
 check(ULP.loads == 1 && sml2.lp_state == "attached" && sml2.value_str(1) == "523767.69", "attach keeps LP RAM")
 
+# 6b. RX inversion: live, saved, the ring and the table stay; attach keeps it; hint
+var ep = sml.hget(C.H_EPOCH)
+check(sml.diagnostics()["invert"] == false && ULP.mem[C.INVERT_ADDR] == 0, "invert off by default")
+check(sml.set_invert("1") == nil && ULP.mem[C.INVERT_ADDR] == 1 && sml.uart_invert == true, "sml_invert 1 sets the LP word")
+check(sml.hget(C.H_EPOCH) == ep && sml.value_str(1) == "523767.69", "invert change keeps the ring and the values")
+var jf = open(C.CONFIG_FILE) var js = json.load(jf.read()) jf.close()
+check(js["uart"]["invert"] == true && size(js["table"]) == 2, "invert saved in the JSON file with the table")
+check(sml.set_invert("maybe") != nil && sml.uart_invert == true, "invalid invert value rejected")
+check(sml.diagnostics()["invert_hw"] == nil, "invert_hw nil until the LP core reads the register back")
+ULP.mem[C.INV_STATE_ADDR] = 0x101
+check(sml.diagnostics()["invert_hw"] == true, "invert_hw from the LP read-back")
+var sml3 = C()
+check(ULP.loads == 1 && sml3.lp_state == "attached" && sml3.uart_invert == true && ULP.mem[C.INVERT_ADDR] == 1, "attach keeps invert")
+ULP.mem[C.UNEXPECTED_COUNT_ADDR] = 5000
+check(sml3.diagnostics()["hint"] != nil, "hint with many bad bytes and no telegram")
+ULP.mem[C.UNEXPECTED_COUNT_ADDR] = 0
+check(sml3.diagnostics()["hint"] == nil, "no hint without bad bytes")
+tasmota.cmd("sml_invert", "0")
+check(string.find(global._last_resp, '"invert":false') > 0 && ULP.mem[C.INVERT_ADDR] == 0, "command sml_invert 0 " + global._last_resp)
+
 # 7. the page compiles and renders
 webserver.buf = []
 var page_class = compile(global._OUT + "/lp_uart_sml_page.be", "file")()

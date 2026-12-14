@@ -67,7 +67,7 @@ class lp_uart_sml_config_class
   end
 
   # POST /lp_uart_sml: a=save&t=<json table> | a=test&k=[ehz|as2020|crc|junk] | a=reload
-  #                    | a=hist&i=<interval s>&w=<wake %> | a=drain
+  #                    | a=hist&i=<interval s>&w=<wake %> | a=drain | a=inv&v=<0|1>
   def post_lp_uart_sml()
     if !webserver.check_privileged_access() return nil end
     import json
@@ -89,6 +89,13 @@ class lp_uart_sml_config_class
         self.send_json({"ok": true, "bytes": n, "kind": size(k) ? k : "ehz"})
       elif a == "hist"
         var e = sml.set_hist_cfg(int(webserver.arg("i")), int(webserver.arg("w")))
+        if e != nil
+          self.send_json({"ok": false, "err": [e]})
+        else
+          self.send_json({"ok": true})
+        end
+      elif a == "inv"
+        var e = sml.set_invert(webserver.arg("v"))
         if e != nil
           self.send_json({"ok": false, "err": [e]})
         else
