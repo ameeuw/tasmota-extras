@@ -86,6 +86,18 @@ check(sml3.diagnostics()["hint"] == nil, "no hint without bad bytes")
 tasmota.cmd("sml_invert", "0")
 check(string.find(global._last_resp, '"invert":false') > 0 && ULP.mem[C.INVERT_ADDR] == 0, "command sml_invert 0 " + global._last_resp)
 
+# 6c. secIndex timestamps on the UTC grid (real AS2020 ring, 900 s): the LP core closed the
+# intervals 0-2 s after the grid point, which used to put two records on the same ts
+var tc = {"utc": 1797258645, "now": 4905472, "rate": 568.124878, "sec_ok": true, "sec": 40574436, "sec_lt": 4905030,
+          "next": 5392073, "iv_lt": 511609, "iv": 900, "w": 9, "grid": true}
+var tts = [40567193, 40568092, 40568993, 40569892, 40570793, 40571692, 40572593, 40573492, 40574392]
+var tok = true
+for k:0..size(tts)-1
+  var x = C.rec_ts(tc, k, 1, tts[k])
+  if x[0] != 1797251400 + 900 * k || x[1] != "sec" tok = false print(f"  rec {k}: {x}") end
+end
+check(tok, "secIndex timestamps: one per grid point")
+
 # 7. the page compiles and renders
 webserver.buf = []
 var page_class = compile(global._OUT + "/lp_uart_sml_page.be", "file")()

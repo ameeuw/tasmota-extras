@@ -1102,7 +1102,7 @@ class lp_uart_sml_class : ulp2berry.ulp2berry_class
     # ts nil without NTP. sec: the secIndex of the interval's last telegram,
     # mapped through the last secIndex and its LP time; lp: the LP time at the
     # interval end; est: from the schedule (secIndex implausible, e.g. another
-    # meter's). On the UTC grid, sec rounds up and lp/est to the nearest end.
+    # meter's). On the UTC grid, sec rounds up (less iv/20) and lp/est to the nearest end.
     static def rec_ts(c, seq, fl, t)
       if c["utc"] == nil return [nil, (fl & 1) ? "sec" : "lp"] end
       var utc = c["utc"]
@@ -1115,7 +1115,10 @@ class lp_uart_sml_class : ulp2berry.ulp2berry_class
           ts = utc - int((c["now"] - c["sec_lt"]) / rate + 0.5) - (c["sec"] - t)
           var oldest = utc - (c["w"] - seq + 2) * iv * 2 - 60
           if ts > utc + 5 || ts < oldest ts = nil end
-          if ts != nil && c["grid"] ts = ((ts + iv - 1) / iv) * iv end
+          # the LP core closes an interval up to a few s after the grid point
+          # (LP clock calibration), so the last telegram may be just past it:
+          # round up, but with the grid tolerance (iv/20, see ts_ctx)
+          if ts != nil && c["grid"] ts = ((ts - iv / 20 + iv - 1) / iv) * iv end
           src = "sec"
         end
         if ts == nil
