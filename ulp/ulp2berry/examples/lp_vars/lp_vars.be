@@ -85,10 +85,11 @@ class lp_vars_class : Driver
     def get_string()
       import ULP
       var length = {{symbols.ulp_string.length}}
-      var char_bytes = bytes(-4 * (length+1))
-      for i:0..length
+      var char_bytes = bytes(-4 * length)
+      for i:0..length-1
         char_bytes.seti(i * 4,ULP.get_mem({{symbols.ulp_string.address}}+i), 4)
       end
+      char_bytes.add(0, 1)    # a full buffer has no NUL
       return char_bytes.asstring()
     end
 
@@ -96,7 +97,10 @@ class lp_vars_class : Driver
       import ULP
       var length = {{symbols.ulp_string.length}}
       var char_bytes = bytes().fromstring(value)
-      for i:0..length
+      # keep room for the terminating NUL, zero-pad to `length` words
+      if char_bytes.size() > 4 * length - 1 char_bytes.resize(4 * length - 1) end
+      char_bytes.resize(4 * length)
+      for i:0..length-1
         ULP.set_mem({{symbols.ulp_string.address}}+i,char_bytes.geti(i * 4,4))
       end
       return self.get_string()

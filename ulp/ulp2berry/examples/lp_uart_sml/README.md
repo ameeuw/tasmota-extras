@@ -1,69 +1,108 @@
 | Supported Targets | ESP32-C5 | ESP32-C6 | ESP32-P4 |
 | ----------------- | -------- | -------- | -------- |
 
-# LP UART Print Example
+# LP UART SML Example
 
-(See the README.md file in the upper level 'examples' directory for more information about examples.)
+The LP core reads SML telegrams (smart-meter IR head) from the LP UART, parses them with
+[sml_parser](https://github.com/olliiiver/sml_parser) and stores the values of up to 10 configured
+OBIS codes in LP RAM. Tasmota/Berry reads the values and edits the OBIS table through `ULP.get_mem/set_mem`.
 
-## Overview
+## Wiring
 
-This example demonstrates how to use print statements from a program running on the LP core.
+| | ESP32-C6 / C5 | ESP32-P4 |
+|---|---|---|
+| LP UART RX (meter IR head TX) | GPIO4 | GPIO15 |
+| LP UART TX (unused) | GPIO5 | GPIO14 |
 
-## How to use example
+The LP UART pins are fixed (IOMUX); the driver rejects any other pin. **9600 baud, 8N1** (the usual SML setting).
 
-### Hardware Required
+### Loopback demo without a meter
 
-To run this example, you should have an ESP based development board that supports the LP UART peripheral on the LP Core and a host machine with a serial input connection.
+`sml_test_send` (or "Send test telegram" on the page) opens an HP serial port with TX on **GPIO7**
+and sends a recorded eHZ telegram. Bridge **GPIO7 -> GPIO4**. It contains:
 
-#### Pin Assignment:
+| OBIS | unit | value |
+|---|---|---|
+| 1-0:1.8.0 (`0100010800ff`) | 30 (Wh) | 2993.0 |
+| 1-0:1.8.1 (`0100010801ff`) | 30 (Wh) | 123456.7 |
+| 1-0:1.8.2 (`0100010802ff`) | 30 (Wh) | 0.0 |
+| 1-0:15.7.0 (`01000f0700ff`) | 27 (W) | 1213.3 |
 
-**Note:** The following pin assignments are used by default.
+The profile "Loopback demo" configures all four. `sml_test_send crc` sends the same telegram with one value byte
+changed (the CRC no longer matches, so it must be rejected), `sml_test_send junk` sends 32 garbage bytes.
+The HP port (GPIO6/7) is only opened on the first send.
 
+## LP core lifetime: attach, don't reload
 
-|                         | Tx     |
-| ----------------------- | -------|
-| ESP32-C6                | GPIO5  |
-| ESP32-C5                | GPIO5  |
-| ESP32-P4                | GPIO14 |
-| Host machine            | Rx     |
+The LP core is meant to run the same binary the whole time. LP RAM and the LP core survive an HP restart
+(verified on a C6: `Restart 1` and a panic, `Restart -1`; not verified: watchdog reset, OTA), so on every (re)load
+the driver first checks LP RAM:
 
-### Build and Flash
+1. the version word `lp_sml_version` (`0x534D4C02`),
+2. the code itself (`.vector/.text/.rodata`, everything below `obis_configs`) against the embedded binary,
+3. the heartbeat `lp_heartbeat`, which the LP main loop increments, must move.
 
-Enter `idf.py -p PORT flash monitor` to build, flash and monitor the project.
+If all three match, Berry **attaches**: no `ULP.load`/`ULP.run`, and the OBIS table, the values and the counters are kept.
+Otherwise (power-on, new binary, stopped core) it loads the binary, writes the load time to `lp_load_stamp`
+and restores the table from the JSON file. "Reload LP core" on the page (or `sml_reload`) forces a load.
 
-(To exit the serial monitor, type ``Ctrl-]``.)
+## Persistence: `/lp_uart_sml.json`
 
-See the [Getting Started Guide](https://docs.espressif.com/projects/esp-idf/en/latest/get-started/index.html) for full steps to configure and use ESP-IDF to build projects.
-
-Use another serial monitor program/instance such as idf.py monitor, minicom or miniterm to send and receive data from the LP core.
-The default baudrate used for the example is 115200. Care must be taken that the configuration matches on both the device and the serial terminal.
-
-## Example Output
-
-The log output from the serial monitor connected to the main core should indicate that the LP core and the LP UART peripheral have been successfully initialized. The main CPU would then enter deep sleep mode.
-
-```bash
-Not an LP core wakeup. Cause = 0
-Initializing...
-LP UART initialized successfully
-LP core loaded with firmware and running successfully
-Entering deep sleep...
+```json
+{"version":1,"table":[{"obis":"0100010800ff","name":"Import","unit":30,"scaler":-1}, ...]}
 ```
 
-The log output from the serial monitor connected to the LP core should display output as below -
+Every save on the page (or `sml_table <json>`) writes LP RAM (live) **and** this file. The file is used after a fresh
+load; if it's missing or invalid, the binary's defaults (1.8.1 and 1.8.0, Wh) stay. Names only live in Berry and
+this file. `set_obis_config` writes LP RAM only and is not saved.
 
-```bash
-Hello from the LP core!!
-This program has run 1 times
-**************************
-Hello from the LP core!!
-This program has run 2 times
-**************************
-Hello from the LP core!!
-This program has run 3 times
-**************************
-```
+## Web UI: `/lp_uart_sml` (Configuration -> LP UART SML)
 
-## Troubleshooting
+- **OBIS table**: code (`1-0:1.8.0*255`, `1.8.0` or hex `0100010800ff`; the other form is shown below the field),
+  name, DLMS unit (dropdown, or "other" with a code), scaler 10⁻³..10³, live value and age, delete. "Add" adds
+  an empty row or a preset (1.8.0/2.8.0 and tariffs, 16.7.0, 15.7.0, 36/56/76.7.0, 32/52/72.7.0, 31/51/71.7.0, 14.7.0).
+  Errors (bad code, duplicates, bad names, table full) are shown before anything is written.
+- **Scaler**: SML telegrams carry their own scaler and the LP core uses the meter's. The scaler set here is what
+  you expect: it sets the decimals and the preview (`raw 29930 × 10⁻¹ = 2993.0 Wh`). If the meter sends another
+  scaler the preview says so.
+- **Learn**: the LP core remembers the last 8 numeric codes it saw that aren't in the table (or are, with another unit),
+  with unit, scaler and raw value, from telegrams with a good CRC only. "Add" puts the code into the table with
+  its unit and scaler and saves.
+- **Profiles, import, export**: eHZ/generic, EasyMeter Q3A, ISKRA MT175, loopback demo (typical codes; check them with
+  learn mode). Export/import the table as the JSON above. Both only fill the form; Save applies it.
+- **Diagnostics**: LP core state ("running since …, attached" or "freshly loaded"), heartbeat, LP UART pins/baud
+  (and the `ULP.uart_init` error, if any), telegrams OK, CRC rejects, bad bytes, last good telegram (stale after 60 s),
+  LP stack high-water mark, test/bad-CRC/garbage telegrams, reload.
+- **LP RAM**: a map of the 8 KB LP RAM and the regions grouped by purpose, derived from the ulp2berry symbol table;
+  the raw symbols are under "Advanced".
 
-(For any technical queries, please open an [issue](https://github.com/espressif/esp-idf/issues) on GitHub. We will get back to you as soon as possible.)
+The page itself (`lp_uart_sml_page.be`) is compiled on demand and dropped afterwards, so its HTML/JS doesn't stay
+in the heap. `lp_uart_sml_config.be` (always loaded) serves the live status (`GET /lp_uart_sml?st=1`, polled every 2 s)
+and the actions (`POST`).
+
+Main page and teleperiod/`Status 10` use the names: `"SML":{"Import":2993.0,"Power":1213.3}`; the web rows show the
+unit and the OBIS code as tooltip.
+
+## Tasmota commands
+
+| command | |
+|---|---|
+| `sml_table` | table with names; `sml_table [{"obis":"1.8.0","name":"Import","unit":30,"scaler":-1},...]` validates, writes and saves |
+| `sml_learn` | codes seen in telegrams but not in the table |
+| `sml_diag` | LP state, counters, telegram age, stack |
+| `sml_reload` | load the LP binary again (resets LP RAM), restore the table from the JSON file |
+| `sml_test_send [crc\|junk]` | demo: send the test telegram on GPIO7 |
+| `get_obis_values`, `get_obis_configs`, `get_obis_config <i>`, `get_obis_value <i>` | raw table/values |
+| `set_obis_config <i>,<obis>,<unit>,<scaler>` | set entry `i` (0..9) in LP RAM only (not saved) |
+
+## LP RAM
+
+8192 B (`CONFIG_ULP_COPROC_RESERVE_MEM`). Learn mode adds 128 B ring + 20 B counters/masks + 12 B scalers and ~0.5 KB code;
+the static image ends at 0x50001C4C, which leaves 932 B for the stack (the read buffer in `main` was cut from 256 to 64 B).
+Measured high-water mark: 272 B.
+
+## Build
+
+Build the LP binary with ESP-IDF v5.5 (`idf.py set-target esp32c6 && idf.py build`, or the repo's Docker image),
+then render the Berry files with `ulp2berry -r -w`. Copy all `lp_uart_sml*.be` and `ulp2berry.be` to the file system.
+Load the result manually first (`br load("/lp_uart_sml.autoexec.be")`); only rename it to `autoexec.be` once it has run cleanly.
