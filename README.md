@@ -10,14 +10,6 @@
 │   ├── pack.sh
 │   └── README.md
 ├── esp8266
-├── ulp/
-│   ├── dist
-│   ├── examples
-│   ├── soc
-│   ├── assemble.py
-│   ├── defines.db
-│   ├── Dockerfile
-│   └── README.md
 └── README.md
 ```
 
@@ -33,6 +25,7 @@ Holds sources for auto configurations of various devices and a packing script fo
 
 Holds sources for scripts and init.bat for esp8266 Tasmota projects.
 
-#### /ulp
+#### ULP / LP core tooling
 
-Holds sources for ULP based applications plus a toolchain (Dockerfile) that builds a berry script fore programming the ULP and communicating with RTC-memory.
+The former `/ulp` directory (the `ulp2berry` build pipeline for ULP / LP core programs, its Docker image and the examples
+such as `lp_uart_sml`) now lives in its own repository, with its history: https://github.com/ameeuw/ulp2berry
