@@ -154,10 +154,17 @@ extern "C"
   int64_t smlOBISByUnit(signed char *scaler, sml_units_t unit);
   float smlPow(int64_t val, signed char scaler);
   /*! Copy OBIS code, unit, scaler and raw value of the last list entry,
-   * whatever its unit. Returns false if it isn't a numeric reading. */
+   * whatever its unit. Returns false if it isn't a numeric reading, and for
+   * an entry it already returned (each entry is reported once, even when the
+   * enclosing list's trailing elements fire SML_LISTEND again). */
   bool smlOBISRaw(unsigned char *obis, unsigned char *unit, signed char *scaler,
                   int64_t *val);
   void smlOBISUnit(float *val, sml_units_t unit);
+  /*! secIndex (seconds counter of the meter, SML_Time CHOICE 1) of the
+   * current telegram, from actSensorTime, refTime or a valTime. Returns false
+   * if the telegram has none (so far). Reset at the start of each telegram;
+   * read it at SML_FINAL. */
+  bool smlSecIndex(uint32_t *sec);
 
   // Be aware that double on Arduino UNO is just 32 bit
 

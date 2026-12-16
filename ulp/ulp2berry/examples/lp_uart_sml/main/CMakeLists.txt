@@ -10,26 +10,10 @@ idf_component_register(SRCS "lp_uart_sml_main.c"
 set(ulp_app_name lp_core_${COMPONENT_NAME})
 
 #
-# 2. Specify all C files.
-#    Files should be placed into a separate directory (in this case, lp_core/),
-#    which should not be added to COMPONENT_SRCS.
-set(ulp_lp_core_sources 
-    "lp_core/main.c"
-    "lp_core/lib/sml.c"
-)
-
-# Add include directory for the ULP sources
-set(ulp_lp_core_includes "${CMAKE_CURRENT_SOURCE_DIR}/lp_core/lib")
-
-#
-# 3. List all the component source files which include automatically
-#    generated LP Core export file, ${ulp_app_name}.h:
-set(ulp_exp_dep_srcs "lp_uart_sml_main.c")
-
-#
-# 4. Call function to build ULP binary and embed in project using the argument
-#    values above.
-ulp_embed_binary(${ulp_app_name} "${ulp_lp_core_sources}" "${ulp_exp_dep_srcs}")
+# 2. Build the LP core program as its own CMake project (lp_core/CMakeLists.txt),
+#    so it gets its own compile options (-msave-restore etc.: LP RAM is tight).
+#    ulp_embed_binary() would use IDF's generic ULP project and ignore them.
+ulp_add_project(${ulp_app_name} "${CMAKE_CURRENT_SOURCE_DIR}/lp_core/")
 
 # Add include directories to the component itself
-target_include_directories(${COMPONENT_LIB} PUBLIC ${ulp_lp_core_includes})
+target_include_directories(${COMPONENT_LIB} PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/lp_core/lib")
