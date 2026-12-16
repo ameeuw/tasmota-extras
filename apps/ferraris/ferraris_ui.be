@@ -1,0 +1,210 @@
+# ferraris_ui.be -- web configuration UI for ferraris.be (Tasmota web server, Berry)
+#
+# Main menu button "Ferraris meter" -> /ferraris. The page itself (HTML+CSS+JS, no CDN) is
+# streamed in 1 KB chunks from ferraris_ui.html (next to this file, i.e. inside ferraris.tapp
+# when packed), so no big string is held in RAM.
+#
+# Routes (all answer JSON unless noted):
+#   GET  /ferraris            the page
+#   GET  /fer_cfg[?reload=1]  current config (reload=1 re-reads /ferraris.json = Revert)
+#   GET  /fer_snap?mode=N     fresh JPEG (image/jpeg) at framesize N (default: configured)
+#   POST /fer_test  j=<json>  start an async test read with unsaved settings:
+#                             {"rois":[[x,y,w,h]..],"rows":[..],"mode":10,"frames":1,"bgr":false,"thr":0.6}
+#   GET  /fer_st              progress / result: {"busy","i","n","el","seq","err","heap","test","last"}
+#   GET  /fer_crops.bmp       20x32 crops the model saw in the last test read (image/bmp)
+#   POST /fer_save  j=<json>  write /ferraris.json (rois, rows, names, mode, frames, bgr, thr, auto)
+
+import webserver
+import json
+
+class FerrarisUI
+  static PAGE = "ferraris_ui.html"
+  var f                   # Ferraris instance
+
+  def init(f)
+    self.f = f
+    tasmota.add_driver(self)
+  end
+
+  def web_add_main_button()
+    webserver.content_send("<p></p><form id=but_fer style='display:block;' action='ferraris' method='get'><button>Ferraris meter</button></form>")
+  end
+
+  def web_add_handler()
+    webserver.on("/ferraris", / -> self.page(), webserver.HTTP_GET)
+    webserver.on("/fer_cfg", / -> self.h_cfg(), webserver.HTTP_GET)
+    webserver.on("/fer_snap", / -> self.h_snap(), webserver.HTTP_GET)
+    webserver.on("/fer_test", / -> self.h_test(), webserver.HTTP_POST)
+    webserver.on("/fer_st", / -> self.h_st(), webserver.HTTP_GET)
+    webserver.on("/fer_crops.bmp", / -> self.h_crops(), webserver.HTTP_GET)
+    webserver.on("/fer_save", / -> self.h_save(), webserver.HTTP_POST)
+  end
+
+  def send_json(s)
+    webserver.content_open(200, "application/json")
+    webserver.content_send(s)
+    webserver.content_close()
+  end
+
+  # binary bodies: content_send(bytes) only passes NULs through for chunks >= 500 bytes
+  # (smaller ones go through strlcpy), so send the buffer in one piece
+  def send_bin(mime, b)
+    webserver.content_open(200, mime)
+    webserver.content_send(b)
+    webserver.content_close()
+  end
+
+  def page()
+    if !webserver.check_privileged_access() return nil end
+    webserver.content_start("Ferraris meter")
+    webserver.content_send_style()
+    var fh
+    var fn = self.f.file(self.PAGE)
+    try
+      fh = open(fn, "r")
+      while true
+        var s = fh.read(1024)
+        if size(s) == 0 break end
+        webserver.content_send(s)
+      end
+      fh.close()
+    except .. as e, m
+      if fh != nil fh.close() end
+      webserver.content_send("<p>Missing " + webserver.html_escape(fn) + ": " + webserver.html_escape(str(m)) + "</p>")
+    end
+    webserver.content_button(webserver.BUTTON_MAIN)
+    webserver.content_stop()
+  end
+
+  def cfg_json()
+    var c = self.f.cfg
+    return json.dump({"cfg": c, "src": self.f.cfg_src, "auto_s": self.f.auto_s, "busy": self.f.busy})
+  end
+
+  def h_cfg()
+    if !webserver.check_privileged_access() return nil end
+    if webserver.has_arg("reload") && !self.f.busy
+      self.f.load_cfg()
+    end
+    self.send_json(self.cfg_json())
+  end
+
+  def h_snap()
+    if !webserver.check_privileged_access() return nil end
+    var mode = nil
+    if webserver.has_arg("mode")
+      mode = int(webserver.arg("mode"))
+      if self.f.MODES.find(mode) == nil mode = nil end
+    end
+    var jpg
+    try
+      jpg = self.f.snap_jpeg(mode)
+    except .. as e, m
+      log("FER: snap error " + str(e) + " " + str(m), 1)
+    end
+    if jpg == nil || size(jpg) < 500
+      webserver.content_open(503, "text/plain")
+      webserver.content_send("camera error")
+      webserver.content_close()
+      return nil
+    end
+    self.send_bin("image/jpeg", jpg)
+    jpg = nil
+  end
+
+  # parse + validate the j=<json> argument; returns map or nil (and answers the request)
+  def arg_json()
+    var p = webserver.has_arg("j") ? json.load(webserver.arg("j")) : nil
+    if !isinstance(p, map)
+      self.send_json('{"err":"bad json"}')
+      return nil
+    end
+    var r = self.f.clean_rois(p.find("rois"))
+    if r == nil || size(r) == 0 || size(r) > 24
+      self.send_json('{"err":"bad rois"}')
+      return nil
+    end
+    var rows = self.f.clean_rows(p.find("rows"), size(r))
+    if rows == nil
+      self.send_json('{"err":"rows must add up to the number of boxes"}')
+      return nil
+    end
+    var mode = int(p.find("mode", self.f.cfg["mode"]))
+    if self.f.MODES.find(mode) == nil
+      self.send_json('{"err":"bad mode"}')
+      return nil
+    end
+    var thr = real(p.find("thr", 0.6))
+    if thr < 0 thr = 0.0 end
+    if thr > 1 thr = 1.0 end
+    var fr = int(p.find("frames", 1))
+    if fr < 1 fr = 1 end
+    if fr > 5 fr = 5 end
+    var o = {"rois": r, "rows": rows, "mode": mode, "frames": fr, "bgr": p.find("bgr") == true, "thr": thr}
+    if p.contains("names") && isinstance(p["names"], list) o["names"] = p["names"] end
+    if p.contains("auto") o["auto"] = int(p["auto"]) end
+    return o
+  end
+
+  def h_test()
+    if !webserver.check_privileged_access() return nil end
+    var o = self.arg_json()
+    if o == nil return nil end
+    if self.f.busy return self.send_json('{"err":"busy (a read is running)"}') end
+    o["test"] = true
+    o["defer"] = true
+    self.f.test_crops = nil
+    if self.f.read(o)
+      self.send_json('{"ok":1}')
+    else
+      self.send_json(json.dump({"err": self.f.err}))
+    end
+  end
+
+  def h_st()
+    if !webserver.check_privileged_access() return nil end
+    var f = self.f
+    var n = f.job != nil ? size(f.job["rois"]) : 0
+    var st = {"busy": f.busy, "test_run": f.job != nil && f.job["test"], "i": f.idx, "n": n,
+              "el": f.busy ? tasmota.millis() - f.t0 : 0, "seq": f.test_seq, "err": f.err,
+              "heap": tasmota.get_free_heap(), "auto_s": f.auto_s, "test": f.test, "last": f.last}
+    self.send_json(json.dump(st))
+  end
+
+  def h_crops()
+    if !webserver.check_privileged_access() return nil end
+    var c = self.f.test_crops
+    if c == nil || size(c) == 0
+      webserver.content_open(404, "text/plain")
+      webserver.content_send("no test crops")
+      webserver.content_close()
+      return nil
+    end
+    var b = self.f.mosaic(c, true)
+    self.send_bin("image/bmp", b)
+    b = nil
+  end
+
+  def h_save()
+    if !webserver.check_privileged_access() return nil end
+    var o = self.arg_json()
+    if o == nil return nil end
+    if self.f.busy return self.send_json('{"err":"busy (a read is running), try again"}') end
+    var c = self.f.cfg
+    var changed = json.dump(c["rois"]) != json.dump(o["rois"])
+    for k : o.keys() c[k] = o[k] end
+    if !c.contains("auto") c["auto"] = 0 end
+    if changed self.f.good = [] end
+    self.f.save_cfg()
+    var a = int(c["auto"])
+    if a != self.f.auto_s
+      # first read after one interval (FerrarisAuto reads at once; not wanted inside a handler)
+      tasmota.remove_timer("ferraris_auto")
+      self.f.auto_s = a
+      if a > 0 tasmota.set_timer(a * 1000, / -> self.f.auto_tick(), "ferraris_auto") end
+    end
+    self.send_json(self.cfg_json())
+  end
+end
+
+ferraris_ui = FerrarisUI(ferraris)

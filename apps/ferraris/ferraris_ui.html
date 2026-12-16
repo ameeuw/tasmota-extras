@@ -1,0 +1,269 @@
+<style>
+#fer{width:min(680px,96vw);font-size:14px;margin:0 auto;padding:0}
+#fer div{padding:0}
+#fer button.s{width:auto;line-height:1.9rem;font-size:.95rem;padding:0 .8rem;margin:0}
+#fer button.s:disabled{opacity:.45}
+#fer .bar{display:flex;flex-wrap:wrap;gap:5px;align-items:center;margin:6px 0}
+#fer fieldset{margin:8px 0;padding:6px 8px}
+#fer input[type=number],#fer input[type=text],#fer select{width:5em;padding:2px;font-size:13px;margin:0}
+#fer input[type=checkbox]{width:auto;margin:0 3px 0 0}
+#fer label{white-space:nowrap}
+#fpic{position:relative;width:100%;background:#111;user-select:none;-webkit-user-select:none;touch-action:none;overflow:hidden}
+#fpic img{display:block;width:100%;pointer-events:none}
+#fpic .ph{color:#888;padding:40px 10px;text-align:center}
+.fbx{position:absolute;border:2px solid #29f;box-sizing:border-box;cursor:move}
+.fbx.sel{border-color:#ff0;z-index:3}
+.fbx .lb{position:absolute;left:-2px;top:-15px;font:11px/13px monospace;background:#29f;color:#000;padding:0 2px;white-space:nowrap;pointer-events:none}
+.fbx.sel .lb{background:#ff0}
+.fbx .hd{display:none;position:absolute;right:-7px;bottom:-7px;width:12px;height:12px;background:#ff0;border:1px solid #000;cursor:nwse-resize}
+.fbx.sel .hd{display:block}
+.fbx .pr{position:absolute;left:-2px;top:100%;margin-top:2px;font:bold 12px/14px monospace;padding:0 2px;color:#000;pointer-events:none;white-space:nowrap}
+#ftab{border-collapse:collapse;font-size:12px;width:100%}
+#ftab td,#ftab th{padding:1px 3px;text-align:center}
+#ftab tr.sel{background:#554}
+#ftab tr{cursor:pointer}
+#ftab input,#ftab select{width:3.8em}
+.fok{background:#3b3}.flo{background:#e90}.fbad{background:#e44}
+#fres .row{margin:4px 0 10px}
+#fres .rd{font:bold 24px monospace;letter-spacing:3px}
+#fres .cl{display:inline-block;text-align:center;margin:2px;vertical-align:top;font:12px monospace}
+#fres .cr{width:40px;height:64px;image-rendering:pixelated;background-repeat:no-repeat;background-color:#000;border:1px solid #444}
+#fres .dg{font-weight:bold;font-size:15px;color:#000;margin-top:2px}
+#fmsg{min-height:1.3em;font-size:13px}
+#fmsg.err{color:#f66}
+.fsm{font-size:12px;color:#aaa}
+</style>
+<div id=fer>
+<div class=bar>
+<button class=s id=fbSnap title='Take a fresh picture'>Take picture</button>
+<button class=s id=fbTest title='Recognise with the boxes and settings on this page (not saved)'>Test read</button>
+<button class=s id=fbSave>Save</button>
+<button class=s id=fbRev title='Reload ferraris.json from the device'>Revert</button>
+<span id=fdirty class=fsm></span>
+</div>
+<div id=fmsg></div>
+<div id=fpic><div class=ph id=fph>no picture yet</div><img id=fimg alt=''></div>
+<div class=bar>
+<button class=s id=fbAdd title='Add a box next to the selected one'>Add box</button>
+<button class=s id=fbDel>Delete box</button>
+<button class=s id=fbOrd title='Number the boxes of each row from left to right'>Order by x</button>
+<label><input type=checkbox id=flock checked>keep 20:32 aspect</label>
+<span class=fsm>drag = move, yellow corner = resize, arrows = move 1 px (shift: resize)</span>
+</div>
+<table id=ftab><thead><tr><th>#</th><th>row</th><th>order</th><th>x</th><th>y</th><th>w</th><th>h</th><th>w:h</th><th>test</th></tr></thead><tbody></tbody></table>
+<fieldset><legend><b>&nbsp;Test read&nbsp;</b></legend><div id=fres class=fsm>Press <i>Test read</i> to recognise the digits with the current boxes (takes about 13 s).</div></fieldset>
+<fieldset><legend><b>&nbsp;Settings&nbsp;</b></legend>
+<div class=bar>
+<label title='Below this confidence a digit counts as uncertain; the reading keeps the last good value for it'>Confidence threshold <input type=number id=fthr min=0 max=1 step=0.05></label>
+<label title='Automatic read every N seconds, 0 = off (saved; starts 60 s after boot)'>Auto-read every <input type=number id=fauto min=0 step=10> s</label>
+</div>
+<div class=bar>
+<label>Frame size <select id=fmode style='width:10em'><option value=6>6: 320x240</option><option value=8>8: 400x296</option><option value=10>10: 640x480</option><option value=11>11: 800x600</option></select></label>
+<label title='Average the crops over this many frames'>Frames <input type=number id=fframes min=1 max=5 step=1></label>
+<label><input type=checkbox id=fbgr>BGR input</label>
+</div>
+<div class=bar>
+<label title='Comma separated, top to bottom'>Row names <input type=text id=fnames style='width:8em'></label>
+</div>
+</fieldset>
+<fieldset><legend><b>&nbsp;Last reading&nbsp;</b></legend><div id=flast class=fsm>-</div></fieldset>
+</div>
+<script>
+(function(){
+var M={6:[320,240],8:[400,296],10:[640,480],11:[800,600]};
+var C=null,B=[],S=-1,FW=640,FH=480,N=['I','II'],dirty=false,busy=false,drag=null,seq=0,thr=0.6;
+function $(i){return document.getElementById(i)}
+function msg(t,e){var m=$('fmsg');m.textContent=t||'';m.className=e?'err':''}
+function setDirty(d){dirty=d;$('fdirty').textContent=d?'unsaved changes':''}
+function api(u,b){
+ var o=b?{method:'POST',headers:{'Content-Type':'application/x-www-form-urlencoded'},body:'j='+encodeURIComponent(JSON.stringify(b))}:{};
+ return fetch(u,o).then(function(r){if(!r.ok)throw new Error('HTTP '+r.status);return r.json()});
+}
+function cls(d,c){return d==null?'fbad':(c<thr*100?'flo':'fok')}
+// ---------------------------------------------------------------- model
+function order(){ // box indices in ROI order: row, then order, then x
+ var a=B.map(function(b,i){return i});
+ a.sort(function(p,q){var a1=B[p],b1=B[q];return a1.r-b1.r||a1.o-b1.o||a1.x-b1.x});
+ return a;
+}
+function renorm(){
+ for(var r=0;r<N.length;r++){
+  var a=B.filter(function(b){return b.r==r});
+  a.sort(function(p,q){return p.o-q.o||p.x-q.x});
+  a.forEach(function(b,i){b.o=i});
+ }
+}
+function counts(){var c=N.map(function(){return 0});B.forEach(function(b){c[b.r]++});return c}
+function body(){
+ var o=order();
+ return {rois:o.map(function(i){var b=B[i];return [b.x,b.y,b.w,b.h]}),rows:counts(),names:N.slice(),
+  mode:+$('fmode').value,frames:+$('fframes').value||1,bgr:$('fbgr').checked,
+  thr:+$('fthr').value,auto:Math.max(0,Math.round(+$('fauto').value||0))};
+}
+function fromCfg(c){
+ C=c;N=(c.names&&c.names.length?c.names:['I','II']).map(String);
+ var rows=c.rows||[c.rois.length],k=0;B=[];
+ rows.forEach(function(n,r){for(var j=0;j<n;j++){var q=c.rois[k++];if(q)B.push({x:q[0],y:q[1],w:q[2],h:q[3],r:Math.min(r,N.length-1),o:j})}});
+ while(k<c.rois.length){var q=c.rois[k++];B.push({x:q[0],y:q[1],w:q[2],h:q[3],r:N.length-1,o:99+k})}
+ while(N.length<rows.length)N.push(String(N.length+1));
+ renorm();
+ $('fthr').value=c.thr!=null?c.thr:0.6;thr=+$('fthr').value;
+ $('fauto').value=c.auto||0;$('fmode').value=c.mode;$('fframes').value=c.frames||1;$('fbgr').checked=!!c.bgr;
+ $('fnames').value=N.join(',');
+ var d=M[c.mode]||[640,480];FW=d[0];FH=d[1];
+ S=B.length?0:-1;setDirty(false);render();
+}
+// ---------------------------------------------------------------- view
+function scale(){var w=$('fpic').clientWidth||FW;return w/FW}
+function place(el,b,k){el.style.left=b.x*k+'px';el.style.top=b.y*k+'px';el.style.width=b.w*k+'px';el.style.height=b.h*k+'px'}
+function render(){
+ var p=$('fpic'),k=scale(),o=order(),pos={};
+ o.forEach(function(i,n){pos[i]=n});
+ if(!$('fimg').naturalWidth)p.style.height=FH*k+'px';else p.style.height='';
+ Array.prototype.slice.call(p.querySelectorAll('.fbx')).forEach(function(e){e.remove()});
+ B.forEach(function(b,i){
+  var e=document.createElement('div');e.className='fbx'+(i==S?' sel':'');e.dataset.i=i;place(e,b,k);
+  e.innerHTML='<span class=lb>#'+pos[i]+' '+N[b.r]+'.'+(b.o+1)+'</span><span class=hd></span>'+
+   (b.pd?'<span class="pr '+b.pd.c+'">'+b.pd.d+' '+b.pd.p+'%</span>':'');
+  p.appendChild(e);
+ });
+ var tb=$('ftab').tBodies[0],h='';
+ o.forEach(function(i){var b=B[i];
+  h+='<tr data-i='+i+(i==S?' class=sel':'')+'><td>'+pos[i]+'</td><td><select data-f=r>'+
+   N.map(function(n,r){return '<option value='+r+(r==b.r?' selected':'')+'>'+n+'</option>'}).join('')+'</select></td>'+
+   '<td><input type=number data-f=o min=1 value='+(b.o+1)+'></td>'+
+   ['x','y','w','h'].map(function(f){return '<td><input type=number data-f='+f+' value='+b[f]+'></td>'}).join('')+
+   '<td>'+(b.w/b.h).toFixed(2)+'</td><td>'+(b.pd?'<span class='+b.pd.c+' style="color:#000;padding:0 3px">'+b.pd.d+' '+b.pd.p+'%</span>':'')+'</td></tr>';
+ });
+ tb.innerHTML=h;
+ $('fbDel').disabled=S<0;
+}
+function clamp(b){
+ b.w=Math.max(4,Math.min(Math.round(b.w),FW));b.h=Math.max(4,Math.min(Math.round(b.h),FH));
+ b.x=Math.max(0,Math.min(Math.round(b.x),FW-b.w));b.y=Math.max(0,Math.min(Math.round(b.y),FH-b.h));
+}
+function changed(){setDirty(true);B.forEach(function(b){delete b.pd});}
+// ---------------------------------------------------------------- picture
+function snap(){
+ var m=$('fmode').value,i=$('fimg');$('fbSnap').disabled=true;msg('taking picture...');
+ i.onload=function(){$('fph').style.display='none';$('fbSnap').disabled=false;msg('picture '+i.naturalWidth+'x'+i.naturalHeight+' at '+new Date().toLocaleTimeString());render()};
+ i.onerror=function(){$('fbSnap').disabled=false;msg('camera error',1)};
+ i.src='/fer_snap?mode='+m+'&t='+Date.now();
+}
+// ---------------------------------------------------------------- editing
+$('fpic').addEventListener('pointerdown',function(e){
+ var t=e.target.closest('.fbx');if(!t)return;
+ var i=+t.dataset.i,b=B[i];S=i;
+ drag={i:i,rs:e.target.classList.contains('hd'),sx:e.clientX,sy:e.clientY,b:{x:b.x,y:b.y,w:b.w,h:b.h},k:scale(),mv:false};
+ render();e.preventDefault();
+});
+document.addEventListener('pointermove',function(e){
+ if(!drag)return;var b=B[drag.i],d=drag.b,dx=(e.clientX-drag.sx)/drag.k,dy=(e.clientY-drag.sy)/drag.k;
+ if(!drag.mv&&Math.abs(dx)+Math.abs(dy)<1)return;drag.mv=true;
+ if(drag.rs){b.w=d.w+dx;b.h=$('flock').checked?b.w*1.6:d.h+dy;
+  if($('flock').checked&&b.y+b.h>FH){b.h=FH-b.y;b.w=b.h/1.6}
+  b.w=Math.min(b.w,FW-b.x);b.h=Math.min(b.h,FH-b.y)}
+ else{b.x=d.x+dx;b.y=d.y+dy}
+ clamp(b);
+ var el=$('fpic').querySelector('.fbx[data-i="'+drag.i+'"]');if(el)place(el,b,drag.k);
+});
+document.addEventListener('pointerup',function(){if(!drag)return;var m=drag.mv;drag=null;if(m){changed();render()}});
+$('ftab').addEventListener('click',function(e){
+ var tr=e.target.closest('tr[data-i]');if(!tr)return;var i=+tr.dataset.i;
+ if(S!=i){S=i;if(e.target.tagName!='INPUT'&&e.target.tagName!='SELECT')render();else{
+  Array.prototype.forEach.call(document.querySelectorAll('#ftab tr,.fbx'),function(x){x.classList.toggle('sel',x.dataset.i==i)})}}
+});
+$('ftab').addEventListener('change',function(e){
+ var tr=e.target.closest('tr[data-i]'),f=e.target.dataset.f;if(!tr||!f)return;
+ var b=B[+tr.dataset.i],v=+e.target.value;S=+tr.dataset.i;
+ if(f=='r'){b.r=v;b.o=1e6;renorm()}
+ else if(f=='o'){v=Math.max(1,v)-1;b.o=v+(v>b.o?0.5:-0.5);renorm()}
+ else{b[f]=v;if($('flock').checked){if(f=='w')b.h=b.w*1.6;if(f=='h')b.w=b.h/1.6}clamp(b)}
+ changed();render();
+});
+$('fbAdd').onclick=function(){
+ var s=B[S],b;
+ if(s)b={x:s.x+s.w+8,y:s.y,w:s.w,h:s.h,r:s.r,o:s.o+0.5};
+ else b={x:FW/2-12,y:FH/2-19,w:24,h:38,r:0,o:1e6};
+ clamp(b);B.push(b);S=B.length-1;renorm();changed();render();
+};
+$('fbDel').onclick=function(){if(S<0)return;B.splice(S,1);S=Math.min(S,B.length-1);renorm();changed();render()};
+$('fbOrd').onclick=function(){B.forEach(function(b){b.o=b.x});renorm();changed();render()};
+document.addEventListener('keydown',function(e){
+ var t=document.activeElement&&document.activeElement.tagName;
+ if(S<0||t=='INPUT'||t=='SELECT'||t=='TEXTAREA')return;
+ var d={ArrowLeft:[-1,0],ArrowRight:[1,0],ArrowUp:[0,-1],ArrowDown:[0,1]}[e.key];
+ if(!d){if(e.key=='Delete')$('fbDel').onclick();return}
+ var b=B[S];if(e.shiftKey){b.w+=d[0];b.h+=d[1];if($('flock').checked)b.h=b.w*1.6}else{b.x+=d[0];b.y+=d[1]}
+ clamp(b);changed();render();e.preventDefault();
+});
+$('fmode').onchange=function(){
+ var d=M[this.value];if(!d)return;
+ if(B.length&&confirm('Scale the boxes to the new frame size?')){
+  B.forEach(function(b){b.x*=d[0]/FW;b.w*=d[0]/FW;b.y*=d[1]/FH;b.h*=d[1]/FH})}
+ FW=d[0];FH=d[1];B.forEach(clamp);changed();render();snap();
+};
+$('fnames').onchange=function(){
+ var a=this.value.split(',').map(function(s){return s.trim()}).filter(function(s){return s});
+ if(!a.length)a=['I'];N=a;B.forEach(function(b){if(b.r>=N.length)b.r=N.length-1});renorm();changed();render();
+};
+['fthr','fauto','fframes','fbgr'].forEach(function(i){$(i).addEventListener('change',function(){if(i=='fthr')thr=+this.value;setDirty(true)})});
+window.addEventListener('resize',render);
+// ---------------------------------------------------------------- test read
+function showLast(l){
+ if(!l){$('flast').textContent='no reading since boot';return}
+ $('flast').innerHTML=l.rows.map(function(r,i){return '<b>'+(N[i]||i)+'</b> <span style="font:bold 18px monospace">'+r+'</span>'}).join(' &nbsp; ')+
+  '<br>'+l.time+', '+(l.ms/1000).toFixed(1)+' s'+(l.unc&&l.unc.length?', uncertain digits #'+l.unc.join(', #'):'');
+}
+function showTest(t,objs,st){
+ var h='',k=0,n=t.conf.length;
+ objs.forEach(function(b){if(b)delete b.pd});
+ t.rows.forEach(function(r,ri){
+  var c=st.rows[ri];
+  h+='<div class=row><b>'+(N[ri]||ri)+'</b> <span class=rd>'+r+'</span> <span class=fsm>raw '+t.raw[ri]+'</span><br>';
+  for(var j=0;j<c;j++,k++){
+   var d=t.digits[k],p=t.conf[k],cl=cls(d,p),ds=d==null?'N':d;
+   if(objs[k])objs[k].pd={d:ds,p:p,c:cl};
+   h+='<div class=cl><div class=cr style="background-image:url(/fer_crops.bmp?s='+st.seq+');background-size:'+(n*40)+'px 64px;background-position:-'+(k*40)+'px 0"></div>'+
+    '<div class="dg '+cl+'">'+ds+'</div>'+p+'%</div>';
+  }
+  h+='</div>';
+ });
+ h+='<div class=fsm>'+(t.ms/1000).toFixed(1)+' s. Green: confidence &ge; threshold, orange: below (uncertain, the saved reading keeps the last good digit), red: not a digit. "?" = uncertain with no good value yet.</div>';
+ $('fres').innerHTML=h;render();
+}
+$('fbTest').onclick=function(){
+ if(busy)return;var b=body(),o=order(),objs=o.map(function(i){return B[i]});
+ if(!b.rois.length){msg('no boxes',1);return}
+ thr=b.thr;busy=true;$('fbTest').disabled=true;msg('starting test read...');
+ api('/fer_test',b).then(function(r){
+  if(r.err)throw new Error(r.err);
+  var t0=Date.now();
+  (function poll(){
+   api('/fer_st').then(function(s){
+    if(s.busy&&s.test_run){$('fres').textContent='Reading digit '+Math.min(s.i+1,s.n)+' of '+s.n+' ... '+((Date.now()-t0)/1000).toFixed(0)+' s';setTimeout(poll,1000);return}
+    busy=false;$('fbTest').disabled=false;
+    if(s.err){msg('test read failed: '+s.err,1);$('fres').textContent='';return}
+    if(!s.test||s.seq==seq){if(Date.now()-t0<60000){busy=true;$('fbTest').disabled=true;setTimeout(poll,1000)}else msg('no result',1);return}
+    seq=s.seq;msg('test read done, heap '+Math.round(s.heap/1024)+' KB');
+    showTest(s.test,objs,{seq:s.seq,rows:b.rows});showLast(s.last);
+   }).catch(function(e){setTimeout(poll,2000)});
+  })();
+ }).catch(function(e){busy=false;$('fbTest').disabled=false;msg('test read: '+e.message,1)});
+};
+// ---------------------------------------------------------------- save / revert
+$('fbSave').onclick=function(){
+ var b=body();
+ api('/fer_save',b).then(function(r){if(r.err)throw new Error(r.err);
+  fromCfg(r.cfg);msg('saved to ferraris.json')}).catch(function(e){msg('save failed: '+e.message,1)});
+};
+$('fbRev').onclick=function(){
+ if(dirty&&!confirm('Discard unsaved changes?'))return;
+ api('/fer_cfg?reload=1').then(function(r){fromCfg(r.cfg);msg('reloaded ferraris.json');snap()}).catch(function(e){msg('revert failed: '+e.message,1)});
+};
+$('fbSnap').onclick=snap;
+// ---------------------------------------------------------------- start
+api('/fer_cfg').then(function(r){fromCfg(r.cfg);snap()}).catch(function(e){msg('config: '+e.message,1)});
+api('/fer_st').then(function(s){seq=s.seq;showLast(s.last);if(s.busy)msg('a read is running')}).catch(function(){});
+})();
+</script>
