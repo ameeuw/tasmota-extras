@@ -41,7 +41,8 @@ class lw_ping
     p.add(self.n, -3)
     var e = a.send(self.FPORT, p)
     if e == nil self.n += 1 end
-    log(f"PING: send #{self.n}: {e == nil ? 'queued' : e}", 2)
+    var t = e != nil ? e : "queued"
+    log(f"PING: send #{self.n}: {t}", 2)
   end
 
   def stop()
