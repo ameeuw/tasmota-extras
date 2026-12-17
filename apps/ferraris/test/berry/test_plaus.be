@@ -297,9 +297,11 @@ check(v({"rebase_h": 0})[1] != nil && v({"rebase_n": 1})[1] != nil, "re-base lim
 p = reg(nil, 59505, T0)
 run(p, [[T0 + 60, "059506"]])
 st = p.status(["I"], T0 + 90)
-check(st[0]["name"] == "I" && st[0]["value"] == 59505 && st[0]["kwh"] == 5950.5 && st[0]["state"] == "pending" && st[0]["k"] == 1 && st[0]["n"] == 3
+check(st[0]["name"] == "I" && st[0]["value"] == 59505 && st[0]["kwh"] == "5950.5" && st[0]["state"] == "pending" && st[0]["k"] == 1 && st[0]["n"] == 3
       && st[0]["age"] == 90 && st[0]["raw"] == "059506" && st[0]["cand"] == 59506, "status: " + json.dump(st))
-check(p.accepted()[0]["value"] == 59505 && p.accepted()[0]["kwh"] == 5950.5, "accepted(): " + json.dump(p.accepted()))
+check(p.accepted()[0]["value"] == 59505 && p.accepted()[0]["kwh"] == "5950.5", "accepted(): " + json.dump(p.accepted()))
+check(P.kwh(20037, 100) == "2003.7" && P.kwh(59505, 1000) == "59505" && P.kwh(59505, 1) == "59.505" && P.kwh(5, 10) == "0.05"
+      && P.kwh(nil, 100) == nil && P.kwh(4, 2.5) == "0.010", "kWh text per unit")
 p.fail(T0 + 120)
 check(p.regs[0]["state"] == "held" && p.regs[0]["reason"] == "read_error" && A(p) == 59505, "fail(): every row held")
 

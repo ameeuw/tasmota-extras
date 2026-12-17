@@ -454,11 +454,10 @@ class FerrarisPlaus
   # per register, for MQTT / FerrarisLast / /fer_st / the page / a LoRaWAN uplink
   def status(names, now)
     var l = []
-    var u = real(self.set["unit_wh"])
     for i : 0 .. size(self.regs) - 1
       var r = self.regs[i]
       var o = {"name": (names != nil && i < size(names)) ? str(names[i]) : str(i + 1),
-               "value": r["a"], "kwh": r["a"] != nil ? r["a"] * u / 1000.0 : nil,
+               "value": r["a"], "kwh": self.kwh(r["a"], self.set["unit_wh"]),
                "time": r["t"], "since": r["since"],
                "age": (r["t"] != nil && now != nil) ? now - r["t"] : nil,
                "how": r["how"], "state": r["state"], "reason": r["reason"],
@@ -474,12 +473,25 @@ class FerrarisPlaus
   # accepted values only (nil value = none yet): what a consumer such as a LoRaWAN uplink may send
   def accepted()
     var l = []
-    var u = real(self.set["unit_wh"])
     for r : self.regs
       l.push({"value": r["a"], "time": r["t"], "since": r["since"], "corrected": r["corr"],
-              "kwh": r["a"] != nil ? r["a"] * u / 1000.0 : nil})
+              "kwh": self.kwh(r["a"], self.set["unit_wh"])})
     end
     return l
+  end
+
+  # kWh as text with the decimals the unit gives (100 Wh -> "5950.5"): exact integer arithmetic, so
+  # no single-precision float noise ("2003.599976") ends up in the JSON
+  static def kwh(v, u)
+    if v == nil return nil end
+    if type(u) == "int" && u > 0 && v <= 2000000000 / u
+      var wh = v * u
+      var d = (u % 1000 == 0) ? 0 : ((u % 100 == 0) ? 1 : ((u % 10 == 0) ? 2 : 3))
+      var s = str(wh / 1000)
+      if d > 0 s += "." + format("%03i", wh % 1000)[0 .. d - 1] end
+      return s
+    end
+    return format("%.3f", v * real(u) / 1000.0)
   end
 
   # f(i, reg) is called whenever an accepted value changes

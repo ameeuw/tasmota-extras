@@ -288,12 +288,13 @@ next reads catch up. The file is created with the first accepted value and remov
 `accepted` in the MQTT result and in `FerrarisLast`, `FerrarisState`, `acc` in `/fer_st`, one entry per row:
 
 ```json
-{"name":"I","value":59506,"kwh":5950.6,"time":1765990000,"since":1765989000,"age":40,"how":"normal",
+{"name":"I","value":59506,"kwh":"5950.6","time":1765990000,"since":1765989000,"age":40,"how":"normal",
  "state":"pending","k":1,"n":3,"reason":null,"raw":"059507","cand":59507,"corrected":false,
  "rejects":2,"contrary":0}
 ```
 
-`value` is the accepted count (the digits as a number), `kwh = value x unit_wh / 1000`; `time` is when it
+`value` is the accepted count (the digits as a number), `kwh` = `value x unit_wh / 1000` as text with the
+decimals of the unit (text, because the device's single-precision floats would print `2003.599976`); `time` is when it
 was last confirmed and `since` when it got this value (UTC seconds), `age` = now - `time`; `how` =
 `bootstrap`, `normal`, `floor`, `manual` or `rebase`; `state` = `ok`, `pending` (`k` of `n`), `held`,
 `rejected` or `none` (no read yet), `reason` = `read_error`, `no_time`, `uncertain`, `last_drum_moving`,
@@ -304,7 +305,7 @@ toward an automatic correction; `fresh: true` while a box change waits for `conf
 For other Berry code (for example a LoRaWAN uplink, which must only ever send accepted values):
 
 ```berry
-ferraris.accepted()     # [{"name":"I","value":59506,"kwh":5950.6,"time":..,"since":..,"corrected":false}, ...]
+ferraris.accepted()     # [{"name":"I","value":59506,"kwh":"5950.6","time":..,"since":..,"corrected":false}, ...]
                         # value nil = nothing accepted yet; nil = check off
 ferraris.plaus.add_listener(def (row, reg) print(row, reg["a"], reg["t"]) end)   # on every change of an accepted value
 ferraris.plaus.seq      # increments on every change (poll this instead of a listener)

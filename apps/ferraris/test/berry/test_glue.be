@@ -92,7 +92,7 @@ check(json.load(T.published)["Ferraris"]["accepted"][1]["raw"] == "020036", "acc
 for i : 1 .. 3 feed("059505", "02003?") end
 check(!os.path.exists(SF) && F.st_writes == 0, "4 reads: nothing accepted, no file")
 l = feed("059505", "020036")
-check(l["accepted"][0]["state"] == "ok" && l["accepted"][0]["value"] == 59505 && l["accepted"][0]["kwh"] == 5950.5 && l["accepted"][1]["state"] == "pending", "row I bootstrapped after 5 reads, row II still pending (" + json.dump(l["accepted"][1]) + ")")
+check(l["accepted"][0]["state"] == "ok" && l["accepted"][0]["value"] == 59505 && l["accepted"][0]["kwh"] == "5950.5" && l["accepted"][1]["state"] == "pending", "row I bootstrapped after 5 reads, row II still pending (" + json.dump(l["accepted"][1]) + ")")
 check(os.path.exists(SF) && F.st_writes == 1, "bootstrap written at once")
 var sj = json.load(rd(SF))
 check(sj["reg"][0]["a"] == 59505 && sj["reg"][1]["a"] == nil && sj["rows"] == [6, 6], "state file: " + rd(SF))
