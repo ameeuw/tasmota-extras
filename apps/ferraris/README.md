@@ -149,14 +149,42 @@ Drawing the boxes by hand is the slow part of setting up a new meter or a moved 
 3. **Start autoconfig**. The page takes a fresh picture at the selected frame size, sends it with the
    instructions to the provider, checks the answer, and draws the proposed boxes dashed on the picture,
    each with the digit the model read there.
-4. Compare the boxes with the picture, then **Apply**. This puts the boxes in the editor and saves them
-   to `/ferraris.json` (the same request as **Save**, so other unsaved settings on the page are saved
-   too). **Undo** saves the configuration that was active before Apply again. **Discard** drops a
+4. Compare the boxes with the picture, then **Apply**. The page puts the boxes in the editor and
+   checks them on the device before anything is saved, see [the check](#the-check-after-apply).
+   If the device reads the digits the model read, the boxes are saved to `/ferraris.json` (the same
+   request as **Save**, so other unsaved settings on the page are saved too). **Discard** drops a
    proposal without changing anything.
-5. Run a **Test read** to see what the classifier makes of the new boxes.
+5. **Undo** brings back the configuration that was active before Apply.
 
-Nothing is changed on the device before Apply. An answer that fails a check is shown with the reason
-and cannot be applied.
+Nothing is changed on the device before the check has passed (or you press **Save anyway**). An
+answer that fails a check is shown with the reason and cannot be applied.
+
+### The check after Apply
+
+The model returns a digit for every box, and the device has its own digit classifier. Apply runs a
+normal test read (`/fer_test`, about 1 s per digit, nothing is saved for it) with the proposed boxes
+and compares the two readings digit by digit. The model's reading is the reference.
+
+| result | rule |
+|---|---|
+| same (green, `=`) | the device read the same digit with a confidence at or above the threshold |
+| uncertain (orange, `~`) | the same digit, but below the threshold; or, **on a drum that can be turning**, a digit one step up or down from the model's, or a result below the threshold / "not a digit" |
+| different (red, `≠`) | everything else |
+| not compared (grey, `–`) | the model gave `?` for this drum |
+
+A drum can be turning if it is the last one of its row, or if every drum to its right shows 9, 0 or
+`?` in the model's reading (a carry). This covers the meter moving on between the picture and the
+test read, and a drum that sits between two digits.
+
+- No digit differs: the boxes are **saved**. Uncertain digits are listed; look at them in a later
+  test read.
+- At least one digit differs: **nothing is saved**. The proposed boxes stay in the editor as unsaved
+  changes with the result per digit. **Undo** drops them, **Verify again** repeats the read,
+  **Save anyway** saves them as they are; you can also correct the boxes and use **Test read** and **Save**.
+- The same happens if the model gave no readable digit, or if the test read did not finish. The page
+  waits at most 90 s for it (also while the device is busy with another read) and then says so.
+
+The check costs no second request to the provider and does not change the proposal.
 
 ### Privacy and the API key
 
@@ -201,7 +229,8 @@ The model gets the picture and its exact pixel size and returns:
 
 - `registers` are the counter rows from top to bottom, `digits` the drums from left to right;
 - each digit is a **tight box around the glyph** in pixels of the picture;
-- `value` is what the model read (`?` for a turning or unreadable drum); it is only displayed;
+- `value` is what the model read (`?` for a turning or unreadable drum); it is shown in the preview and
+  compared with the device's test read after Apply;
 - `problems` lists the model's doubts and is shown as notes;
 - `found: false` means it saw no counter.
 

@@ -43,6 +43,10 @@
 #flOut .e{color:#f66}
 #flOut .w{color:#e90}
 #fer label.wrap{white-space:normal}
+#flVer .vr{margin:4px 0}
+#flVer .vc{display:inline-block;text-align:center;margin:2px;padding:1px 4px;font:12px monospace;color:#000;vertical-align:top}
+#flVer .vc b{display:block;font-size:15px}
+.fnc{background:#999}
 </style>
 <div id=fer>
 <div class=bar>
@@ -63,7 +67,8 @@
 </div>
 <table id=ftab><thead><tr><th>#</th><th>row</th><th>order</th><th>x</th><th>y</th><th>w</th><th>h</th><th>w:h</th><th>test</th></tr></thead><tbody></tbody></table>
 <fieldset><legend><b>&nbsp;Auto-configuration (LLM)&nbsp;</b></legend>
-<div class=fsm>Takes a fresh picture and sends it <b>from this browser</b> to the provider below, which returns the digit boxes.
+<div class=fsm>Takes a fresh picture and sends it <b>from this browser</b> to the provider below, which returns the digit boxes
+and the digits it read. Apply checks them with a test read on the device before anything is saved.
 The picture leaves your network and can show the meter number. The API key is used for that one request only;
 it is never sent to this device.</div>
 <div class=bar>
@@ -77,12 +82,15 @@ it is never sent to this device.</div>
 <div class=bar>
 <label title='Optional. Digits per counter row, top to bottom, including decimal places, e.g. 6,6. Empty: the model counts them'>Digits per row <input type=text id=flDig style='width:6em' placeholder=auto autocomplete=off></label>
 <button class=s id=flGo>Start autoconfig</button>
-<button class=s id=flApply hidden title='Use the proposed boxes and save them to ferraris.json'>Apply</button>
+<button class=s id=flApply hidden title='Check the proposed boxes with a test read on the device and save them to ferraris.json if it agrees with the model'>Apply</button>
 <button class=s id=flDiscard hidden>Discard</button>
-<button class=s id=flUndo hidden title='Save the configuration that was active before Apply again'>Undo</button>
+<button class=s id=flUndo hidden title='Back to the configuration that was active before Apply'>Undo</button>
+<button class=s id=flRetry hidden title='Repeat the test read and the comparison'>Verify again</button>
+<button class=s id=flForce hidden title='Save the proposed boxes although the check did not pass'>Save anyway</button>
 </div>
 <div id=flMsg></div>
 <div id=flOut class=fsm></div>
+<div id=flVer class=fsm></div>
 </fieldset>
 <fieldset><legend><b>&nbsp;Test read&nbsp;</b></legend><div id=fres class=fsm>Press <i>Test read</i> to recognise the digits with the current boxes (takes about 13 s).</div></fieldset>
 <fieldset><legend><b>&nbsp;Settings&nbsp;</b></legend>
@@ -130,8 +138,8 @@ The box for one digit
   Give "?" as its value.
 - The digits of one register have the same size and even spacing. Use that to place a digit that is
   partly hidden by glare or a reflection, and mention it in "problems".
-- "value" is the digit you read, "0" to "9", or "?" if it cannot be read. It is shown to the user as
-  a check and is not used for the configuration.
+- "value" is the digit you read, "0" to "9", or "?" if it cannot be read. It is compared with what
+  the reader recognises in your box, so give "?" rather than a guess.
 
 When you are not sure
 Do not guess. If the picture does not show a meter counter, or is too dark, blurred or cut off to
@@ -183,7 +191,7 @@ function fromCfg(c){
  $('fauto').value=c.auto||0;$('fmode').value=c.mode;$('fframes').value=c.frames||1;$('fbgr').checked=!!c.bgr;
  $('fnames').value=N.join(',');
  var d=M[c.mode]||[640,480];FW=d[0];FH=d[1];
- S=B.length?0:-1;setDirty(false);render();
+ S=B.length?0:-1;setDirty(false);llmEnd();render();
 }
 // ---------------------------------------------------------------- view
 function scale(){var w=$('fpic').clientWidth||FW;return w/FW}
@@ -305,24 +313,44 @@ function showTest(t,objs,st){
  h+='<div class=fsm>'+(t.ms/1000).toFixed(1)+' s. Green: confidence &ge; threshold, orange: below (uncertain, the saved reading keeps the last good digit), red: not a digit. "?" = uncertain with no good value yet.</div>';
  $('fres').innerHTML=h;render();
 }
+var TEST_MAX=90000; // ms; a read takes about 1 s per digit
+// Start a test read with the unsaved settings b and wait for its result: resolves with the /fer_st
+// answer that holds it, rejects on an error or after TEST_MAX. prog(text) gets the progress.
+function runTest(b,prog){
+ var t0=Date.now(),fails=0;
+ function el(){return ((Date.now()-t0)/1000).toFixed(0)+' s'}
+ function over(){return Date.now()-t0>=TEST_MAX}
+ function wait(ms){return new Promise(function(ok){setTimeout(ok,ms)})}
+ function start(){
+  return api('/fer_test',b).then(function(r){
+   if(!r.err)return;
+   if(!/^busy/.test(r.err))throw new Error(r.err);
+   if(over())throw new Error('the device was busy with another read for '+TEST_MAX/1000+' s');
+   prog('the device is busy with another read, waiting ... '+el());return wait(2000).then(start);
+  });
+ }
+ function poll(){
+  return api('/fer_st').then(function(s){fails=0;return s},function(e){
+   if(++fails>=5)throw new Error('the device does not answer ('+e.message+')');return null;
+  }).then(function(s){
+   if(s&&s.busy&&s.test_run)prog('Reading digit '+Math.min(s.i+1,s.n)+' of '+s.n+' ... '+el());
+   else if(s&&s.test&&s.seq!=seq){seq=s.seq;return s}
+   else if(s&&!s.busy&&s.err)throw new Error(s.err);
+   if(over())throw new Error('no result within '+TEST_MAX/1000+' s');
+   return wait(1000).then(poll);
+  });
+ }
+ return start().then(poll);
+}
 $('fbTest').onclick=function(){
  if(busy)return;var b=body(),o=order(),objs=o.map(function(i){return B[i]});
  if(!b.rois.length){msg('no boxes',1);return}
  thr=b.thr;busy=true;$('fbTest').disabled=true;msg('starting test read...');
- api('/fer_test',b).then(function(r){
-  if(r.err)throw new Error(r.err);
-  var t0=Date.now();
-  (function poll(){
-   api('/fer_st').then(function(s){
-    if(s.busy&&s.test_run){$('fres').textContent='Reading digit '+Math.min(s.i+1,s.n)+' of '+s.n+' ... '+((Date.now()-t0)/1000).toFixed(0)+' s';setTimeout(poll,1000);return}
-    busy=false;$('fbTest').disabled=false;
-    if(s.err){msg('test read failed: '+s.err,1);$('fres').textContent='';return}
-    if(!s.test||s.seq==seq){if(Date.now()-t0<60000){busy=true;$('fbTest').disabled=true;setTimeout(poll,1000)}else msg('no result',1);return}
-    seq=s.seq;msg('test read done, heap '+Math.round(s.heap/1024)+' KB');
-    showTest(s.test,objs,{seq:s.seq,rows:b.rows});showLast(s.last);
-   }).catch(function(e){setTimeout(poll,2000)});
-  })();
- }).catch(function(e){busy=false;$('fbTest').disabled=false;msg('test read: '+e.message,1)});
+ runTest(b,function(t){$('fres').textContent=t}).then(function(s){
+  msg('test read done, heap '+Math.round(s.heap/1024)+' KB');
+  showTest(s.test,objs,{seq:s.seq,rows:b.rows});showLast(s.last);
+ }).catch(function(e){msg('test read failed: '+e.message,1);$('fres').textContent=''})
+ .then(function(){busy=false;$('fbTest').disabled=false});
 };
 // ---------------------------------------------------------------- save / revert
 $('fbSave').onclick=function(){
@@ -336,9 +364,10 @@ $('fbRev').onclick=function(){
 };
 $('fbSnap').onclick=snap;
 // ---------------------------------------------------------------- LLM auto-configuration
-// The browser sends a fresh picture straight to the provider and gets the digit boxes back. The
-// device only delivers the picture and later receives the result through the normal /fer_save;
-// the API key never reaches it.
+// The browser sends a fresh picture straight to the provider and gets the digit boxes and the digits
+// the model read back. Apply runs a test read with these boxes on the device (/fer_test, nothing is
+// saved for it) and compares it digit by digit with the model's reading; only if no digit differs
+// the boxes are saved through the normal /fer_save. The API key never reaches the device.
 //
 // To add a provider, add one entry to PROV:
 //   name, model (default), url, headers(key), build(model,prompt,jpegBase64,schema) -> request body,
@@ -373,7 +402,7 @@ var PROV={
 };
 var LLM_MARGIN=1.4; // crop window height = glyph height x this; the window is 20:32 like the classifier input
 var LLM_ROMAN=['I','II','III','IV'];
-var LP=null,LPREV=null,lbusy=false,lurl=null;
+var LP=null,LPREV=null,LV=null,lbusy=false,lurl=null; // LV: applied proposal that is not saved yet {prev,ref,rows}
 function lmsg(t,e){var m=$('flMsg');m.textContent=t||'';m.className=e?'err':''}
 function lstore(k,v){try{if(v===undefined)return localStorage.getItem(k);if(v===null)localStorage.removeItem(k);else localStorage.setItem(k,v)}catch(e){}return null}
 function lkeyName(){return 'fer_llm_key:'+$('flProv').value}
@@ -499,7 +528,7 @@ function llmShow(){
  llmList(o,'Notes from the model:',LP.problems);
  llmList(o,'Checks:',LP.warnings,'w');
  $('flApply').hidden=!ok;$('flDiscard').hidden=false;
- lmsg(ok?'Check the dashed boxes on the picture (the model\'s reading is shown above each), then press Apply.':
+ lmsg(ok?'Check the dashed boxes on the picture (the model\'s reading is shown above each), then press Apply: a test read on the device checks them before they are saved.':
   'The answer did not pass the checks; nothing was changed.',!ok);
  render();
 }
@@ -517,7 +546,7 @@ $('flGo').onclick=function(){
  if(!key){lmsg('Enter an API key for '+p.name+'.',1);return}
  if(!model){lmsg('Enter a model name.',1);return}
  lstore(lkeyName(),$('flRem').checked?key:null);
- llmDrop();lbusy=true;$('flGo').disabled=true;$('fbSnap').disabled=true;lmsg('taking picture...');
+ llmDrop();LV=null;$('flVer').textContent='';lbusy=true;llmBtn();$('fbSnap').disabled=true;lmsg('taking picture...');
  var t0=Date.now(),tick=null;
  fetch('/fer_snap?mode='+m+'&t='+t0).then(function(r){if(!r.ok)throw new Error('camera error (HTTP '+r.status+')');return r.blob()})
  .then(function(bl){
@@ -534,24 +563,109 @@ $('flGo').onclick=function(){
   var res;try{res=JSON.parse(r.text)}catch(e){throw new Error('the model\'s answer is not valid JSON')}
   clearInterval(tick);LP=llmCheck(res,w,h,hint);LP.usage=r.usage;llmShow();
  }).catch(function(e){clearInterval(tick);lmsg('Autoconfig failed: '+e.message+'. Nothing was changed.',1)})
- .then(function(){lbusy=false;$('flGo').disabled=false;$('fbSnap').disabled=false});
+ .then(function(){lbusy=false;llmBtn();$('fbSnap').disabled=false});
 };
+function llmBtn(){ // buttons for the current state
+ $('flGo').disabled=lbusy;
+ $('flRetry').hidden=$('flForce').hidden=!LV;$('flUndo').hidden=!LV&&!LPREV;
+ $('flRetry').disabled=$('flForce').disabled=$('flUndo').disabled=$('flApply').disabled=lbusy;
+}
+function llmEnd(){ // from fromCfg: the editor shows a saved configuration again
+ if(LV){LV=null;$('flVer').textContent='';lmsg('')}
+ llmBtn();
+}
+// Compare the model's digits (ref, '0'-'9' or '?') with a test read t. One entry per digit:
+// {v: model, d: device, p: confidence %, s}; s = 'ok' same digit, 'unc' uncertain, 'bad' different,
+// 'nc' not compared (the model gave '?').
+// 'unc': the same digit but below the confidence threshold; or a drum that can be turning (the
+// last one of its row, or one with only 9, 0 or ? to its right = a carry) where the device is one
+// step away from the model or below the threshold.
+function llmCmp(ref,rows,t){
+ var out=[],k=0;
+ rows.forEach(function(n){
+  var roll=true,a=[];
+  for(var j=n-1;j>=0;j--){
+   var i=k+j,v=ref[i],d=t.digits[i],low=d==null||t.unc.indexOf(i)>=0,s;
+   if(v=='?')s='nc';
+   else if(d!=null&&String(d)==v)s=low?'unc':'ok';
+   else if(roll&&(low||(d-v+10)%10==1||(v-d+10)%10==1))s='unc';
+   else s='bad';
+   a[j]={v:v,d:d==null?'N':String(d),p:t.conf[i],s:s};
+   if(v!='9'&&v!='0'&&v!='?')roll=false;
+  }
+  out=out.concat(a);k+=n;
+ });
+ return out;
+}
+function llmVerShow(r,rows){
+ var o=$('flVer'),k=0,C2={ok:'fok',unc:'flo',bad:'fbad',nc:'fnc'},SY={ok:'=',unc:'~',bad:'≠',nc:'–'},
+  TI={ok:'same digit',unc:'uncertain: low confidence or a turning drum',bad:'different digit',nc:'not compared: the model gave ?'};
+ o.textContent='';
+ rows.forEach(function(n,ri){
+  var d=document.createElement('div'),b=document.createElement('b');d.className='vr';b.textContent=(N[ri]||ri)+' ';d.appendChild(b);
+  for(var j=0;j<n;j++,k++){
+   var x=r[k],c=document.createElement('span'),v=document.createElement('b');
+   c.className='vc '+C2[x.s];c.title=TI[x.s];c.dataset.s=x.s;v.textContent=x.v;c.appendChild(v);
+   c.appendChild(document.createTextNode(SY[x.s]+' '+x.d+' '+x.p+'%'));d.appendChild(c);
+  }
+  o.appendChild(d);
+ });
+ var l=document.createElement('div');
+ l.textContent='Top: the digit the model read. Below: the digit the device read in that box and its confidence. '+
+  '= green: same. ~ orange: uncertain (low confidence, or a turning drum one step away). ≠ red: different. – grey: not compared (the model gave ?).';
+ o.appendChild(l);
+}
+function llmSave(b,prev,text){
+ return api('/fer_save',b).then(function(r){if(r.err)throw new Error(r.err);
+  LV=null;LPREV=prev;fromCfg(r.cfg);lmsg(text);
+ }).catch(function(e){lmsg('Saving failed ('+e.message+'). The proposed boxes are in the editor but not saved.',1)});
+}
+function llmVerify(){ // test read with the boxes in the editor, compare with LV.ref, save if nothing differs
+ if(!LV||lbusy)return;
+ if(busy){lmsg('A test read is running. Press Verify again when it is done.',1);return}
+ var b=body(),o=order(),objs=o.map(function(i){return B[i]}),lv=LV;
+ if(b.rows.join()!=lv.rows.join()){lmsg('The boxes were changed after Apply, so the model\'s digits no longer belong to them. Use Test read and Save, or Undo.',1);return}
+ thr=b.thr;lbusy=busy=true;$('fbTest').disabled=true;llmBtn();$('flVer').textContent='';
+ lmsg('Checking the proposed boxes with a test read on the device (not saved yet) ...');
+ runTest(b,function(t){lmsg('Checking the proposed boxes on the device (not saved yet): '+t)}).then(function(s){
+  var t=s.test;
+  if(LV!=lv)return;
+  if(!Array.isArray(t.digits)||t.digits.length!=lv.ref.length||!Array.isArray(t.unc))throw new Error('the test read returned '+(t.digits?t.digits.length:0)+' digits, expected '+lv.ref.length);
+  showTest(t,objs,{seq:s.seq,rows:b.rows});showLast(s.last);
+  var r=llmCmp(lv.ref,lv.rows,t),n={ok:0,unc:0,bad:0,nc:0};
+  r.forEach(function(x){n[x.s]++});
+  var cmp=n.ok+n.unc+n.bad,nc=n.nc?' '+n.nc+' not compared (the model gave ?).':'';
+  llmVerShow(r,lv.rows);
+  if(n.bad){lmsg('Mismatch, not saved: the device reads '+n.bad+' of '+cmp+' compared digits differently from the model (red below).'+nc+
+   ' Undo drops the proposed boxes; or correct them in the editor and use Test read and Save.',1);return}
+  if(!cmp){lmsg('Not saved: the model gave no readable digit, so there is nothing to compare. Undo drops the proposed boxes.',1);return}
+  return llmSave(b,lv.prev,(n.unc?'Saved to ferraris.json. The device agrees with the model on '+n.ok+' of '+cmp+' compared digits; '+n.unc+
+   ' uncertain (orange below: low confidence or a turning drum).':'Verified and saved to ferraris.json: the device reads all '+cmp+' compared digits as the model did.')+
+   nc+' Undo brings the previous configuration back.');
+ }).catch(function(e){if(LV==lv)lmsg('Not saved: the check did not finish ('+e.message+'). Verify again, or Undo to drop the proposed boxes.',1)})
+ .then(function(){lbusy=busy=false;$('fbTest').disabled=false;llmBtn()});
+}
 $('flDiscard').onclick=function(){llmDrop();lmsg('proposal discarded')};
 $('flApply').onclick=function(){
- if(!LP||LP.errors.length)return;
- var prev=llmCur(),rows=LP.rows;
+ if(!LP||LP.errors.length||lbusy)return;
+ if(busy){lmsg('A test read is running. Press Apply when it is done.',1);return}
+ var prev=llmCur(),rows=LP.rows,ref=[];
  N=rows.map(function(r){return r.name});B=[];
- rows.forEach(function(r,ri){r.boxes.forEach(function(q,j){B.push({x:q.x,y:q.y,w:q.w,h:q.h,r:ri,o:j})})});
+ rows.forEach(function(r,ri){r.boxes.forEach(function(q,j){B.push({x:q.x,y:q.y,w:q.w,h:q.h,r:ri,o:j});ref.push(q.v)})});
  $('fnames').value=N.join(',');S=0;llmDrop();
- api('/fer_save',body()).then(function(r){if(r.err)throw new Error(r.err);
-  LPREV=prev;fromCfg(r.cfg);$('flUndo').hidden=false;
-  lmsg('Applied and saved to ferraris.json. Run a Test read to check it; Undo brings the previous configuration back.');
- }).catch(function(e){setDirty(true);render();lmsg('Apply: saving failed ('+e.message+'). The boxes are in the editor but not saved.',1)});
+ LV={prev:prev,ref:ref,rows:rows.map(function(r){return r.boxes.length})};setDirty(true);render();llmVerify();
+};
+$('flRetry').onclick=llmVerify;
+$('flForce').onclick=function(){
+ if(!LV||lbusy)return;
+ llmSave(body(),LV.prev,'Saved to ferraris.json without a passed check. Undo brings the previous configuration back.');
 };
 $('flUndo').onclick=function(){
+ if(lbusy)return;
+ if(LV){fromCfg(C);lmsg('Proposed boxes dropped. Nothing was saved; the saved configuration is unchanged.');return}
  if(!LPREV)return;
  api('/fer_save',LPREV).then(function(r){if(r.err)throw new Error(r.err);
-  LPREV=null;$('flUndo').hidden=true;fromCfg(r.cfg);lmsg('Previous configuration restored and saved.');
+  LPREV=null;$('flVer').textContent='';fromCfg(r.cfg);lmsg('Previous configuration restored and saved.');
  }).catch(function(e){lmsg('Undo failed: '+e.message,1)});
 };
 $('flProv').onchange=function(){
