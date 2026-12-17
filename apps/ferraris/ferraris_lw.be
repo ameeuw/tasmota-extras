@@ -3,12 +3,15 @@
 # Two classes:
 #   FerrarisLw     pure Berry (no tasmota/file calls): settings, payload encoder, send policy.
 #                  Time is passed in, so it runs in the host tests (test/berry/test_lw.be).
-#   FerrarisLwApp  the glue on the device: loads lorawan_node.be (OTAA class A node on Tasmota's
-#                  raw LoRa driver) when LoRaWAN is on, asks the policy every second and after
-#                  each read, sends, keeps the status for the page; the write-only key route.
+#   FerrarisLwApp  the glue on the device: asks the policy every second and after each read and
+#                  sends through the LoRaWAN app (lorawan.tapp, global.lorawan, API 1), which owns
+#                  the radio, the keys, the session and the joins; holds the radio while a read or
+#                  picture runs; keeps the status for the page.
 #
 # Only accepted values (ferraris.accepted()) are ever sent, never raw reads. Without the
 # plausibility check there are no accepted values, so LoRaWAN is unavailable then.
+# global.lorawan is looked up each time it is used: Tasmota loads the .tapp files in directory
+# order, so the LoRaWAN app may load after this app, or not be installed at all.
 #
 # Payload, FPort 20, 2 + 6 x n bytes, big endian (README "LoRaWAN uplink"):
 #   byte 0   version << 4 | n (number of registers, 1..15)
@@ -28,14 +31,12 @@ class FerrarisLw
   static MAX_REGS = 15
   static DEF = {"lw": false, "lw_space": 15, "lw_hb": 60}
   static LIMITS = {"lw_space": [1, 1440], "lw_hb": [5, 1440]}      # minutes
-  static JOIN_BACKOFF = [60, 120, 300, 600, 1800, 3600]              # s after the n-th join request
   static AFTER_READ_MS = 500        # send this long after a read has finished
   static START_MS = 20000           # nothing before this long after the app started (TFL loads at 8 s)
 
   var set                           # effective settings
   var last_up                       # millis of the last uplink (nil = none since start/join)
   var sent                          # [[value, corrected], ...] of the last uplink (nil = none)
-  var join_n, next_join             # join requests since the last success; millis of the next allowed one
   var read_end                      # millis when the last read finished (nil = none)
   var t0                            # millis when the policy was created
 
@@ -140,22 +141,18 @@ class FerrarisLw
   def init(set, now)
     self.set = set
     self.t0 = now
-    self.join_n = 0
   end
 
-  # c: {"busy": a read or picture is running, "joined", "joining", "tx_wait" (ms), "acc" (accepted()), "ok" (keys + radio fine)}
-  # -> "join", "start" (first uplink since start/join), "event", "heartbeat" or nil (nothing to do now)
+  # c: {"busy": a read or picture is running, "acc" (accepted()), "ok" (the LoRaWAN app is there),
+  #     "pending" (our last frame still waits in the LoRaWAN app)}
+  # -> "start" (first uplink since start/join), "event", "heartbeat" or nil (nothing to do now).
+  # Joins, the duty cycle and the radio are the LoRaWAN app's business: a send while it is not joined
+  # makes it join.
   def decide(now, c)
     if !self.set["lw"] || !c.find("ok") return nil end
     if now - self.t0 < self.START_MS return nil end
-    if c.find("busy") return nil end
+    if c.find("busy") || c.find("pending") return nil end
     if self.read_end != nil && now - self.read_end < self.AFTER_READ_MS return nil end
-    if c.find("tx_wait", 0) > 0 return nil end
-    if !c.find("joined")
-      if c.find("joining") return nil end
-      if self.next_join != nil && now - self.next_join < 0 return nil end
-      return "join"
-    end
     var acc = c.find("acc")
     if acc == nil return nil end
     if self.last_up == nil return "start" end
@@ -186,18 +183,8 @@ class FerrarisLw
     self.sent = self.values(acc)
   end
 
-  # a Join Request went out: the next one only after the back-off
-  def join_sent(now)
-    var b = self.JOIN_BACKOFF
-    var s = b[self.join_n < size(b) ? self.join_n : size(b) - 1]
-    self.join_n += 1
-    self.next_join = now + s * 1000
-  end
-
-  # joined: start again (first uplink at once, back-off reset)
+  # the node (re)joined: start again (first uplink at once)
   def joined()
-    self.join_n = 0
-    self.next_join = nil
     self.last_up = nil
     self.sent = nil
   end
@@ -216,81 +203,85 @@ class FerrarisLw
   end
 end
 
+
 # ---------------------------------------------------------------- device glue
 class FerrarisLwApp
-  static KEYS = "/lorawan_keys.json"        # the node's own key file (never in ferraris.json)
-  static NODE = "lorawan_node.be"
-  static FREQ = [433.1, 434.7]              # MHz as the driver shows it (1 decimal) = 433.05-434.79 band
-  static MAX_DBM = 10
+  static MIN_API = 1                        # global.lorawan interface this app needs
+  static RETRY_MS = 30000                   # after a refused send ("not joined", "busy", ...) ask again this much later
+  static HOLD = "ferraris"
   var f                                     # Ferraris instance
   var pol                                   # FerrarisLw policy
-  var node                                  # lorawan_node instance (nil = not loaded)
-  var deveui                                # DevEUI from the key file (not secret), nil = no keys
+  var app                                   # the LoRaWAN app our handler is registered with (nil = none)
+  var cb                                    # our event handler
+  var pend                                  # our frame waiting in the LoRaWAN app: {"acc","kind","size"} (nil = none)
+  var next_try                              # millis: no send before (after a refusal)
   var err                                   # last error text (nil = none)
-  var ups, joins, last_up_utc, last_kind, last_size
+  var ups, joins, last_up_utc, last_kind, last_size, last_fcnt
   var plaus_seen                            # plausibility instance a listener was added to
-  var load_failed                           # don't retry loading the node until the keys change
+  var holding                               # we hold the LoRaWAN app's radio (a read or picture runs)
 
   def init(f)
     self.f = f
     self.ups = 0
     self.joins = 0
     self.pol = FerrarisLw(FerrarisLw.settings(f.cfg), tasmota.millis())
-    self.read_keys()
+    self.cb = def (ev, info) self.on_event(ev, info) end
     tasmota.add_driver(self)
     tasmota.add_cmd("FerrarisLw", def (cmd, idx, payload) tasmota.resp_cmnd(json.dump({"FerrarisLw": self.status()})) end)
     tasmota.add_cmd("FerrarisLwSend", def (cmd, idx, payload) self.cmd_send() end)
   end
 
+  # the LoRaWAN app -> [app or nil, state]: "ok", "missing" (not installed), "old" (API older than MIN_API)
+  def lookup()
+    import global
+    import introspect
+    var a = global.contains("lorawan") ? global.lorawan : nil
+    if a == nil return [nil, "missing"] end
+    var v = introspect.get(a, "api")
+    if type(v) != "int" || v < self.MIN_API return [nil, "old"] end
+    if a != self.app                        # first use, or the app was loaded again: register with this one
+      if self.app != nil try self.app.remove_handler(self.cb) except .. end end
+      self.app = a
+      self.pend = nil
+      a.on_event(self.cb)
+    end
+    return [a, "ok"]
+  end
+
+  static def app_text(s)
+    if s == "missing" return "LoRaWAN app not installed (lorawan.tapp)" end
+    if s == "old" return format("LoRaWAN app too old (needs API %i): update lorawan.tapp", FerrarisLwApp.MIN_API) end
+    return nil
+  end
+
   # settings changed (page, FerrarisSet, Revert)
   def apply()
-    var was = self.pol.set["lw"]
     self.pol.set = FerrarisLw.settings(self.f.cfg)
-    if was && !self.pol.set["lw"] self.unload() end
-  end
-
-  def unload()
-    if self.node != nil
-      self.node.stop()
-      self.node.on_join = nil
-      self.node = nil
-      log("FER: LoRaWAN off", 2)
-    end
-  end
-
-  # DevEUI of the key file, nil if there is none (the AppKey stays in the file)
-  def read_keys()
-    self.deveui = nil
-    var m = self.f.read_json(self.KEYS)
-    if m != nil && type(m.find("DevEUI")) == "string" && size(m["DevEUI"]) == 16 && type(m.find("AppKey")) == "string" && size(m["AppKey"]) == 32
-      self.deveui = m["DevEUI"]
-    end
-  end
-
-  # radio inside 433.05-434.79 MHz and at most 10 dBm (the driver shows the frequency with 1 decimal)
-  def radio_ok()
-    var r = tasmota.cmd("LoRaConfig", true)
-    var c = r != nil ? r.find("LoRaConfig") : nil
-    if c == nil return "no LoRa radio (LoRaConfig)" end
-    var fr = c.find("Frequency")
-    if isinstance(fr, list) fr = fr[0] end
-    var p = c.find("OutputPower")
-    if type(fr) != "real" && type(fr) != "int" return "LoRaConfig shows no frequency" end
-    if fr < self.FREQ[0] || fr > self.FREQ[1] return format("radio at %.1f MHz, outside 433.05-434.79 MHz: not sending", fr) end
-    if type(p) != "int" || p > self.MAX_DBM return format("radio power %s dBm, more than %i dBm: not sending", str(p), self.MAX_DBM) end
-    return nil
+    if !self.pol.set["lw"] self.busy_changed() end
   end
 
   def busy() return self.f.busy || size(self.f.holds) > 0 end
 
+  # a read or picture started or ended: hold or release the radio of the LoRaWAN app (no frame of any app
+  # goes out during a capture). The hold times out by itself after 60 s.
+  def busy_changed()
+    var b = self.pol.set["lw"] && self.busy()
+    if b == self.holding && !b return end
+    var a = self.lookup()[0]
+    if a == nil self.holding = false return end
+    if b a.hold(self.HOLD, 60000) else a.release(self.HOLD) end
+    self.holding = b
+  end
+
   def acc() return self.f.accepted() end
 
-  def every_second() self.tick() end
+  def every_second() self.busy_changed() self.tick() end
 
   # a read has finished (or failed): look again AFTER_READ_MS later
   def read_done()
     var now = tasmota.millis()
     self.pol.read_done(now)
+    self.busy_changed()
     if self.pol.set["lw"]
       tasmota.remove_timer("ferraris_lw")
       tasmota.set_timer(FerrarisLw.AFTER_READ_MS + 20, / -> self.tick(), "ferraris_lw")
@@ -298,6 +289,28 @@ class FerrarisLwApp
   end
 
   def kick() tasmota.set_timer(1000, / -> self.tick(), "ferraris_lw") end
+
+  def on_event(ev, info)
+    if ev == "joined"
+      self.joins += 1
+      self.pol.joined()
+      self.next_try = nil
+      self.kick()
+    elif ev == "sent" && info.find("fport") == FerrarisLw.FPORT && self.pend != nil
+      self.pol.uplink_sent(tasmota.millis(), self.pend["acc"])
+      self.ups += 1
+      self.last_up_utc = tasmota.rtc()["utc"]
+      self.last_kind = self.pend["kind"]
+      self.last_size = self.pend["size"]
+      self.last_fcnt = info.find("fcnt")
+      self.pend = nil
+      self.err = nil
+    elif ev == "send failed" && info.find("fport") == FerrarisLw.FPORT
+      self.pend = nil
+      self.err = "uplink not sent: " + str(info.find("reason"))
+      self.next_try = tasmota.millis() + self.RETRY_MS
+    end
+  end
 
   def tick()
     if !self.pol.set["lw"] return end
@@ -308,147 +321,65 @@ class FerrarisLwApp
       self.plaus_seen = self.f.plaus
       self.f.plaus.add_listener(def (i, reg) self.kick() end)
     end
-    if self.deveui == nil self.err = "no keys" return end
-    if self.busy() return end
-    if self.node == nil
-      if self.load_failed return end
-      self.load()                       # the node checks its own radio settings before its LoRaConfig
-      return                            # first decision in the next tick
-    end
-    var c = {"busy": false, "joined": self.node.joined(), "joining": self.node.joining != nil,
-             "tx_wait": self.node.tx_wait(), "acc": self.acc(), "ok": self.node.err == nil}
+    var l = self.lookup()
+    var a = l[0]
+    if a == nil self.err = self.app_text(l[1]) return end
+    if self.next_try != nil && now - self.next_try < 0 return end
+    var c = {"busy": self.busy(), "acc": self.acc(), "ok": true, "pending": self.pend != nil}
     var d = self.pol.decide(now, c)
     if d == nil return end
-    var e = self.radio_ok()
-    if e != nil self.err = e return end
-    if d == "join"
-      self.node.join()
-      self.pol.join_sent(now)
-      self.err = nil
-      return
+    self.send(a, d, c["acc"])
+  end
+
+  # build and hand one uplink to the LoRaWAN app -> nil or the reason it refused
+  def send(a, kind, acc)
+    var p = self.pol.payload(acc, self.f.plaus.set["unit_wh"], self.f.now_utc())
+    var e = a.send(FerrarisLw.FPORT, p)
+    if e != nil
+      self.err = e == "not joined" ? "LoRaWAN not joined yet (the LoRaWAN app joins now)" : "LoRaWAN: " + e
+      self.next_try = tasmota.millis() + self.RETRY_MS
+      return e
     end
-    var a = c["acc"]
-    var p = self.pol.payload(a, self.f.plaus.set["unit_wh"], self.f.now_utc())
-    e = self.node.uplink(FerrarisLw.FPORT, p)
-    if e != nil self.err = "uplink: " + e return end
-    self.pol.uplink_sent(now, a)
-    self.ups += 1
-    self.last_up_utc = tasmota.rtc()["utc"]
-    self.last_kind = d
-    self.last_size = size(p)
+    self.pend = {"acc": acc, "kind": kind, "size": size(p)}
+    self.next_try = nil
     self.err = nil
-  end
-
-  def load()
-    import global
-    try
-      self.node = compile(self.f.file(self.NODE), "file")()
-    except .. as e, m
-      self.err = "cannot load " + self.NODE + ": " + str(m)
-      self.load_failed = true
-      self.node = nil
-      return
-    end
-    if self.node.err != nil
-      self.err = self.node.err
-      self.node.stop()
-      self.node = nil
-      self.load_failed = true
-      return
-    end
-    self.node.retry = false             # joins are timed by the policy (back-off up to 1 h)
-    self.node.on_join = def ()
-      self.joins += 1
-      self.pol.joined()
-      self.kick()
-    end
-    if self.node.joined() log("FER: LoRaWAN session restored, no join needed", 2) end
-    self.err = nil
-  end
-
-  # FerrarisLwSend: one uplink now (accepted values; duty cycle and busy still apply, spacing not)
-  def cmd_send()
-    if !self.pol.set["lw"] || self.node == nil || !self.node.joined() return tasmota.resp_cmnd(json.dump({"FerrarisLwSend": "not joined or LoRaWAN off"})) end
-    if self.busy() return tasmota.resp_cmnd(json.dump({"FerrarisLwSend": "busy"})) end
-    var e = self.radio_ok()
-    if e != nil return tasmota.resp_cmnd(json.dump({"FerrarisLwSend": e})) end
-    var a = self.acc()
-    var p = self.pol.payload(a, self.f.plaus.set["unit_wh"], self.f.now_utc())
-    e = self.node.uplink(FerrarisLw.FPORT, p)
-    if e == nil
-      self.pol.uplink_sent(tasmota.millis(), a)
-      self.ups += 1
-      self.last_up_utc = tasmota.rtc()["utc"]
-      self.last_kind = "manual"
-      self.last_size = size(p)
-    end
-    tasmota.resp_cmnd(json.dump({"FerrarisLwSend": e == nil ? p.tohex() : e}))
-  end
-
-  # write-only: new keys from the page (POST /fer_lw_keys). Returns nil or an error text.
-  # The keys are never logged, returned or kept in ferraris.json.
-  def set_keys(p)
-    import string
-    var o = {}
-    for k : [["deveui", "DevEUI", 16], ["joineui", "JoinEUI", 16], ["appkey", "AppKey", 32]]
-      var v = p.find(k[0])
-      if type(v) != "string" return k[1] + " is missing" end
-      v = string.toupper(string.replace(string.replace(v, " ", ""), ":", ""))
-      if size(v) != k[2] return format("%s must be %i hex digits", k[1], k[2]) end
-      for j : 0 .. size(v) - 1
-        if string.find("0123456789ABCDEF", v[j]) < 0 return k[1] + " must be hex digits (0-9, A-F)" end
-      end
-      o[k[1]] = v
-    end
-    if o["DevEUI"] == "0000000000000000" return "DevEUI must not be all zeros" end
-    if o["AppKey"] == "00000000000000000000000000000000" return "AppKey must not be all zeros" end
-    try
-      var fh = open(self.KEYS, "w")
-      fh.write(json.dump(o))
-      fh.close()
-    except .. as e, m
-      return "cannot write the key file"
-    end
-    o = nil
-    self.read_keys()
-    self.load_failed = false
-    if self.node != nil                 # new identity: forget the session, join again
-      self.node.err = self.node.load_keys()
-      self.node.forget()
-      self.node.joining = nil
-      self.pol.joined()
-      self.pol.next_join = nil
-      self.pol.join_n = 0
-    end
-    log("FER: LoRaWAN keys saved (DevEUI " + str(self.deveui) + ")", 2)
     return nil
   end
 
-  # status for the page and FerrarisLw (no keys, no session keys)
+  # FerrarisLwSend: one uplink now (accepted values; the LoRaWAN app's duty cycle and holds still apply, the spacing not)
+  def cmd_send()
+    var l = self.lookup()
+    if l[0] == nil return tasmota.resp_cmnd(json.dump({"FerrarisLwSend": self.app_text(l[1])})) end
+    if !self.pol.set["lw"] || self.f.plaus == nil return tasmota.resp_cmnd(json.dump({"FerrarisLwSend": "LoRaWAN off or plausibility check off"})) end
+    if self.busy() return tasmota.resp_cmnd(json.dump({"FerrarisLwSend": "busy"})) end
+    var e = self.send(l[0], "manual", self.acc())
+    tasmota.resp_cmnd(json.dump({"FerrarisLwSend": e == nil ? "queued" : e}))
+  end
+
+  # status for the page and FerrarisLw (no keys)
   def status()
     var s = self.pol.set
+    var l = self.lookup()
+    var a = l[0]
     var o = {"on": s["lw"], "space": s["lw_space"], "hb": s["lw_hb"], "avail": self.f.plaus != nil,
-             "keys": self.deveui != nil, "deveui": self.deveui, "joined": false, "err": self.err,
-             "ups": self.ups, "joins": self.joins, "last_up": self.last_up_utc, "last_kind": self.last_kind,
-             "last_size": self.last_size, "loaded": self.node != nil}
-    var n = self.node
-    if n != nil
-      o["joined"] = n.joined()
-      o["joining"] = n.joining != nil
-      if n.joined()
-        o["devaddr"] = format("%08X", n.st["devaddr"])
-        o["fcnt"] = n.st["fcnt"]
+             "app": l[1], "page": "/lorawan", "err": self.err, "ups": self.ups, "joins": self.joins,
+             "last_up": self.last_up_utc, "last_kind": self.last_kind, "last_size": self.last_size,
+             "last_fcnt": self.last_fcnt, "queued": self.pend != nil, "joined": false}
+    if a != nil
+      var st = a.status()
+      o["app_on"] = st.find("on")
+      o["keys"] = st.find("keys")
+      o["deveui"] = st.find("deveui")
+      o["joined"] = st.find("joined") == true
+      o["joining"] = st.find("joining") == true
+      o["devaddr"] = st.find("devaddr")
+      o["fcnt"] = st.find("fcnt")
+      o["app_err"] = st.find("err")
+      if s["lw"] && self.f.plaus != nil && o["joined"]
+        o["next_s"] = self.pol.next_in(tasmota.millis(), self.acc()) / 1000
       end
-      o["tx"] = n.stats["tx"]
-      o["airtime_ms"] = n.stats["airtime_ms"]
-      o["rx"] = n.stats["rx"]
-      if n.stats.find("rssi") != nil o["rssi"] = n.stats["rssi"] o["snr"] = n.stats["snr"] end
-      if s["lw"] && self.f.plaus != nil
-        var now = tasmota.millis()
-        o["next_s"] = n.joined() ? self.pol.next_in(now, self.acc()) / 1000 :
-                      (self.pol.next_join != nil && self.pol.next_join - now > 0 ? (self.pol.next_join - now) / 1000 : 0)
-      end
-      if n.err != nil && self.err == nil o["err"] = n.err end
+    elif s["lw"]
+      o["err"] = self.app_text(l[1])
     end
     return o
   end

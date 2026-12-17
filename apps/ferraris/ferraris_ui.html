@@ -118,6 +118,7 @@ html{scroll-padding-bottom:90px}
 .acs{display:inline-block;padding:0 7px;font-size:12px;font-weight:700;line-height:20px}
 .acw{margin-top:4px;font-size:14px}
 .acx{margin-top:8px;padding:10px 12px;border-radius:8px;background:var(--fn)}
+#flwp{padding:8px 4px;font-weight:600;color:var(--fp)}
 .lws{display:grid;grid-template-columns:max-content 1fr;gap:2px 12px;margin-top:10px;font-size:14px}.lws dt{color:var(--fm)}.lws dd{margin:0;overflow-wrap:anywhere}
 .acx .bar{margin-top:8px}.acx small{margin-top:6px}.acx input{max-width:12em;font-family:var(--mo);letter-spacing:2px}
 @media(pointer:coarse){#fer button,#fer input,#fer select{min-height:44px}#fer input[type=checkbox]{width:24px;height:24px;min-height:0}}
@@ -201,7 +202,7 @@ it is never sent to this device.</div>
 <label class=ff>Correct after<span class=fu><input type=number id=frebh min=1 max=8760 step=1>hours</span></label>
 <label class=ff>and at least<span class=fu><input type=number id=frebn min=2 max=10000 step=1>reads</span></label>
 <div class=fsub>LoRaWAN uplink</div>
-<label class="fk fw"><input type=checkbox id=flw><span>Send the accepted reading by LoRaWAN<small>Off by default. Only accepted values are sent, never single reads, so this needs the plausibility check. Keys and status: card <i>LoRaWAN</i> below.</small></span></label>
+<label class="fk fw"><input type=checkbox id=flw><span>Send the accepted reading by LoRaWAN<small>Off by default. Only accepted values are sent, never single reads, so this needs the plausibility check. Sent through the LoRaWAN app (<code>lorawan.tapp</code>), which holds the keys; status: card <i>LoRaWAN</i> below.</small></span></label>
 <label class=ff>Minimum spacing<span class=fu><input type=number id=flwsp min=1 max=1440 step=1>min</span><small>A changed accepted value is sent at most this often (1 to 1440).</small></label>
 <label class=ff>Heartbeat<span class=fu><input type=number id=flwhb min=5 max=1440 step=1>min</span><small>Without a change, the values are sent again after this time (5 to 1440, not below the spacing).</small></label>
 </div>
@@ -224,19 +225,9 @@ it is never sent to this device.</div>
 </div>
 <div class=fc id=flwc>
 <h3 class=fh>LoRaWAN<span>optional</span></h3>
-<div class=fsm>Sends the accepted reading by LoRaWAN (433 MHz, OTAA). Switch it on under Settings, Advanced.</div>
+<div class=fsm>Sends the accepted reading by LoRaWAN (433 MHz, FPort 20) through the LoRaWAN app. Switch it on under Settings, Advanced; keys, joining and the radio are on the <a href=/lorawan>LoRaWAN node</a> page.</div>
 <dl id=flwst class=lws><dt>Status</dt><dd>-</dd></dl>
-<div class=bar><button class=q id=fbLw>Refresh</button></div>
-<details id=flwk><summary>Device keys</summary>
-<div class=fsm>From your network server (for a Tasmota LoRaWAN bridge: the same AppKey as its <code>LoRaWanAppKey&lt;n&gt;</code>).
-The keys are stored on this device in their own file, not in ferraris.json. This page never shows the AppKey again: to change the keys, enter all three. Saving new keys starts a new join.</div>
-<div class=fg>
-<label class=ff>DevEUI<input type=text id=flwd autocomplete=off spellcheck=false maxlength=23 placeholder="16 hex digits"></label>
-<label class=ff>JoinEUI (AppEUI)<input type=text id=flwj autocomplete=off spellcheck=false maxlength=23 placeholder="16 hex digits"></label>
-<label class="ff fw">AppKey<input type=password id=flwa autocomplete=off spellcheck=false maxlength=47 placeholder="32 hex digits"><small>Secret. Sent once to the device, never returned.</small></label>
-</div>
-<div class=bar><button id=fbLwK>Save keys</button></div>
-</details>
+<div class=bar><button class=q id=fbLw>Refresh</button><a id=flwp class=q href=/lorawan>LoRaWAN node page</a></div>
 <div id=fm7><div id=flwm role=status></div></div>
 </div>
 <div class=fc>
@@ -550,29 +541,23 @@ function lwShow(l){
  if(l!==undefined)LW=l;l=LW;var d=$('flwst');if(!l){d.innerHTML='<dt>Status</dt><dd>-</dd>';return}
  var r=[];
  function add(k,v){r.push('<dt>'+k+'</dt><dd>'+v+'</dd>')}
+ var lk=' (<a href=/lorawan>LoRaWAN node page</a>)';
  if(!l.avail)add('Status','<b>Not available</b>: the plausibility check is off (Settings, Advanced). Only accepted values are sent.');
- else if(!l.on)add('Status','Off'+(l.keys?'':'. No keys set yet.'));
- else add('Status',l.joined?'<span class="acs fok">joined</span>':l.joining?'<span class="acs flo">joining</span>':!l.keys?'<span class="acs flo">no keys</span>':'<span class="acs flo">not joined</span>');
- add('Keys set',l.keys?'yes, DevEUI <b style="font-family:var(--mo)">'+esc(l.deveui)+'</b>':'no');
- if(l.devaddr)add('Device address',esc(l.devaddr));
- add('Last uplink',l.last_up?when(l.last_up)+' ('+esc(l.last_kind)+(l.last_size?', '+l.last_size+' bytes':'')+')':'none since the device started');
- if(l.fcnt!=null)add('Frame counter',String(l.fcnt));
+ else if(l.app=='missing')add('Status','<span class="acs flo">LoRaWAN app not installed</span> Upload <code>lorawan.tapp</code> and restart.'+(l.on?'':' Sending is off.'));
+ else if(l.app=='old')add('Status','<span class="acs flo">LoRaWAN app too old</span> Update <code>lorawan.tapp</code> and restart.');
+ else if(!l.on)add('Status','Off (Settings, Advanced)');
+ else if(!l.app_on)add('Status','<span class="acs flo">LoRaWAN app off</span> Switch it on'+lk);
+ else if(!l.keys)add('Status','<span class="acs flo">no keys</span> Enter them'+lk);
+ else add('Status',l.joined?'<span class="acs fok">joined</span>':l.joining?'<span class="acs flo">joining</span>':'<span class="acs flo">not joined</span> (joins when the reader sends)');
+ if(l.app=='ok'&&l.deveui)add('Device','DevEUI <b style="font-family:var(--mo)">'+esc(l.deveui)+'</b>'+(l.devaddr?', address '+esc(l.devaddr):''));
+ add('Last uplink',l.last_up?when(l.last_up)+' ('+esc(l.last_kind)+(l.last_size?', '+l.last_size+' bytes':'')+(l.last_fcnt!=null?', FCnt '+l.last_fcnt:'')+')':(l.queued?'waiting in the LoRaWAN app':'none since the device started'));
+ if(l.fcnt!=null)add('Frame counter','next '+String(l.fcnt));
  if(l.on&&l.joined&&l.next_s!=null)add('Next uplink','in about '+mins(l.next_s)+' at the latest, after a read');
- if(l.on&&!l.joined&&l.keys&&l.next_s)add('Next join','in about '+mins(l.next_s));
- if(l.tx!=null)add('Sent since start',l.tx+' frames, '+(l.airtime_ms/1000).toFixed(1)+' s on air');
- if(l.rssi!=null)add('Last downlink','RSSI '+l.rssi+' dBm, SNR '+l.snr+' dB');
- add('Last error',l.err?'<span style="color:var(--fe)">'+esc(l.err)+'</span>':'none');
+ var er=l.err||(l.on&&l.app_err?'LoRaWAN app: '+l.app_err:null);
+ add('Last error',er?'<span style="color:var(--fe)">'+esc(er)+'</span>':'none');
  d.innerHTML=r.join('');
 }
 $('fbLw').onclick=function(){api('/fer_st').then(function(s){lwShow(s.lw);lmsg7('')}).catch(function(e){lmsg7('Refresh failed: '+e.message,1)})};
-$('fbLwK').onclick=function(){
- var k={deveui:$('flwd').value.trim(),joineui:$('flwj').value.trim(),appkey:$('flwa').value.trim()},h=/^[0-9A-Fa-f :]+$/;
- if(!h.test(k.deveui)||!h.test(k.joineui)||!h.test(k.appkey)){lmsg7('Enter all three keys as hex digits (0-9, A-F).',1);return}
- $('fbLwK').disabled=true;
- api('/fer_lw_keys',k).then(function(r){if(r.err)throw new Error(r.err);
-  $('flwd').value=$('flwj').value=$('flwa').value='';lwShow(r.lw);lmsg7('Keys saved on the device'+(r.lw&&r.lw.on?'; it joins the network now.':'. Switch LoRaWAN on under Settings, Advanced, and save.'),2)})
- .catch(function(e){lmsg7('Keys not saved: '+e.message,1)}).then(function(){k=null;$('fbLwK').disabled=false});
-};
 window.addEventListener('resize',render);
 // ---------------------------------------------------------------- test read
 function showLast(l){

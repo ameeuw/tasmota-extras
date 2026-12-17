@@ -1,4 +1,4 @@
-# host mock of Tasmota's crypto module, only what lorawan_node.be uses. NOT AES: encrypt1 leaves the
+# host mock of Tasmota's crypto module, only what lorawan_node.be (LoRaWAN app, apps/lorawan) uses. NOT AES: encrypt1 leaves the
 # block unchanged, so MICs and session keys are deterministic but meaningless (the real vectors are
 # checked on the device with LwSelfTest).
 var crypto = module('crypto')

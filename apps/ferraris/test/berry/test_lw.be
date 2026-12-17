@@ -93,66 +93,58 @@ check(meq(d, {"Device": "Ferraris reader"}), "decode: other FPort -> base fields
 check(D.add_web_sensor() != "", "web sensor line")
 
 # ---------------------------------------------------------------- policy
-def ctx(joined, acc, extra)
-  var c = {"busy": false, "joined": joined, "joining": false, "tx_wait": 0, "acc": acc, "ok": true}
+def ctx(acc, extra)
+  var c = {"busy": false, "acc": acc, "ok": true, "pending": false}
   if extra != nil for k : extra.keys() c[k] = extra[k] end end
   return c
 end
 var M = 60000
 var P = L(L.settings({"lw": true}), 0)
 var A = [{"value": nil}, {"value": 20036, "time": now, "corrected": false}]
-check(P.decide(10000, ctx(false, A)) == nil, "nothing in the first 20 s after start")
-check(P.decide(20000, ctx(false, A)) == "join", "then a join")
+check(P.decide(10000, ctx(A)) == nil, "nothing in the first 20 s after start")
+check(P.decide(20000, ctx(A)) == "start", "then the start uplink (joined or not: a send makes the LoRaWAN app join)")
 var off = L(L.settings({}), 0)
-check(off.decide(30000, ctx(false, A)) == nil && off.decide(30000, ctx(true, A)) == nil, "LoRaWAN off: never anything")
-check(P.decide(20000, ctx(false, A, {"ok": false})) == nil, "no keys / node error: nothing")
-check(P.decide(20000, ctx(false, A, {"busy": true})) == nil, "a read is running: no join")
-check(P.decide(20000, ctx(false, A, {"tx_wait": 100})) == nil, "duty cycle wait: nothing")
-# join back-off
+check(off.decide(30000, ctx(A)) == nil, "LoRaWAN off: never anything")
+check(P.decide(20000, ctx(A, {"ok": false})) == nil, "LoRaWAN app missing or too old: nothing")
+check(P.decide(20000, ctx(A, {"busy": true})) == nil, "a read is running: nothing")
+check(P.decide(20000, ctx(A, {"pending": true})) == nil, "our frame still waits in the LoRaWAN app: nothing")
+check(P.decide(20000, ctx(nil)) == nil, "no accepted values (check off): nothing")
+import introspect
+check(introspect.get(L, "JOIN_BACKOFF") == nil && introspect.get(P, "join_sent") == nil, "no join timing in the policy (the LoRaWAN app owns joins)")
 var t = 20000
-var gaps = []
-for i : 1 .. 8
-  P.join_sent(t)
-  check(P.decide(t + 9000, ctx(false, A, {"joining": true})) == nil, "join " + str(i) + ": waiting for the Join Accept")
-  var nx = t + 10000
-  while P.decide(nx, ctx(false, A)) == nil nx += 1000 end
-  gaps.push((nx - t) / 1000)
-  t = nx
-end
-check(gaps == [60, 120, 300, 600, 1800, 3600, 3600, 3600], "join back-off 1, 2, 5, 10, 30 min, then hourly: " + str(gaps))
 # joined: first uplink at once
 P.joined()
-check(P.decide(t, ctx(true, A)) == "start", "joined: first uplink at once (start)")
+check(P.decide(t, ctx(A)) == "start", "joined: first uplink at once (start)")
 var pl = P.payload(A, 100, now)
 check(pl[1] == 0x12 && pl[13] == 0x05, "start uplink: start flag, row II new: " + pl.tohex())
 P.uplink_sent(t, A)
-check(P.decide(t + 1000, ctx(true, A)) == nil, "right after it: nothing")
-check(P.decide(t + 59 * M, ctx(true, A)) == nil, "no change for 59 min: nothing")
-check(P.decide(t + 60 * M, ctx(true, A)) == "heartbeat", "60 min: heartbeat")
+check(P.decide(t + 1000, ctx(A)) == nil, "right after it: nothing")
+check(P.decide(t + 59 * M, ctx(A)) == nil, "no change for 59 min: nothing")
+check(P.decide(t + 60 * M, ctx(A)) == "heartbeat", "60 min: heartbeat")
 pl = P.payload(A, 100, now)
 check(pl[1] == 0x02 && pl[13] == 0x01, "heartbeat: no event/start flag, not new")
 P.uplink_sent(t + 60 * M, A)
 t += 60 * M
 # a change 1 min later: waits for the spacing
 var A2 = [{"value": nil}, {"value": 20037, "time": now, "corrected": false}]
-check(P.decide(t + 1 * M, ctx(true, A2)) == nil, "changed 1 min after an uplink: held back by the 15 min spacing")
-check(P.decide(t + 15 * M - 1000, ctx(true, A2)) == nil, "still held at 14:59")
-check(P.decide(t + 15 * M, ctx(true, A2, {"busy": true})) == nil, "15 min but a read is running: held")
+check(P.decide(t + 1 * M, ctx(A2)) == nil, "changed 1 min after an uplink: held back by the 15 min spacing")
+check(P.decide(t + 15 * M - 1000, ctx(A2)) == nil, "still held at 14:59")
+check(P.decide(t + 15 * M, ctx(A2, {"busy": true})) == nil, "15 min but a read is running: held")
 P.read_done(t + 15 * M + 3000)
-check(P.decide(t + 15 * M + 3200, ctx(true, A2)) == nil, "0.2 s after the read: held")
-check(P.decide(t + 15 * M + 3500, ctx(true, A2)) == "event", "0.5 s after the read: event uplink")
+check(P.decide(t + 15 * M + 3200, ctx(A2)) == nil, "0.2 s after the read: held")
+check(P.decide(t + 15 * M + 3500, ctx(A2)) == "event", "0.5 s after the read: event uplink")
 pl = P.payload(A2, 100, now)
 check(pl[1] == 0x0A && pl[13] == 0x05 && pl[7] == 0x00, "event payload: event flag, row II new, row I not: " + pl.tohex())
 P.uplink_sent(t + 15 * M + 3500, A2)
 t += 15 * M + 3500
-check(P.decide(t + 20 * M, ctx(true, A2)) == nil, "unchanged after the event: next one is the heartbeat")
+check(P.decide(t + 20 * M, ctx(A2)) == nil, "unchanged after the event: next one is the heartbeat")
 check(P.next_in(t + 20 * M, A2) == 40 * M, "status: heartbeat in 40 min")
 var A3 = [{"value": nil}, {"value": 20037, "time": now, "corrected": true}]
-check(P.decide(t + 16 * M, ctx(true, A3)) == "event", "the corrected flag alone is a change too")
-check(P.decide(t + 60 * M, ctx(true, A2)) == "heartbeat", "heartbeat 60 min after the event")
+check(P.decide(t + 16 * M, ctx(A3)) == "event", "the corrected flag alone is a change too")
+check(P.decide(t + 60 * M, ctx(A2)) == "heartbeat", "heartbeat 60 min after the event")
 # a rejoin starts over
 P.joined()
-check(P.decide(t + 61 * M, ctx(true, A2)) == "start", "after a new join: start uplink at once")
+check(P.decide(t + 61 * M, ctx(A2)) == "start", "after a new join: start uplink at once")
 # a 60-min simulation at 1-min reads with the default policy and a value rising every 2 min
 var Q = L(L.settings({"lw": true}), 0)
 Q.joined()
@@ -163,7 +155,7 @@ for m : 1 .. 180
   var a = [{"value": val, "time": now, "corrected": false}]
   var tt = m * M
   Q.read_done(tt - 1000)
-  var k = Q.decide(tt, ctx(true, a))
+  var k = Q.decide(tt, ctx(a))
   if k != nil Q.uplink_sent(tt, a) sent.push(m) end
 end
 check(sent == [1, 16, 31, 46, 61, 76, 91, 106, 121, 136, 151, 166], "3 h, value changing every 2 min: one uplink per 15 min: " + str(sent))
@@ -172,7 +164,7 @@ R.joined()
 sent = []
 for m : 1 .. 180
   var a = [{"value": 20000, "time": now, "corrected": false}]
-  var k = R.decide(m * M, ctx(true, a))
+  var k = R.decide(m * M, ctx(a))
   if k != nil R.uplink_sent(m * M, a) sent.push(m) end
 end
 check(sent == [1, 61, 121], "3 h, no change: start + hourly heartbeat: " + str(sent))

@@ -33,7 +33,8 @@
 #   plaus, unit_wh, max_kw, dir, rebase, rebase_h, rebase_n, confirm, confirm_new
 #         = plausibility check of the readings (ferraris_plaus.be, README "Accepted reading")
 #   lw, lw_space, lw_hb = LoRaWAN uplink of the accepted values (ferraris_lw.be, README "LoRaWAN uplink"):
-#         on/off (default off), minimum spacing and heartbeat in minutes. The keys are NOT here.
+#         on/off (default off), minimum spacing and heartbeat in minutes. Sent through the LoRaWAN app
+#         (lorawan.tapp, global.lorawan), which owns the radio, keys and session; the keys are NOT here.
 #
 # Commands:
 #   FerrarisRead            capture + classify all ROIs (async; result in log, published
@@ -50,9 +51,9 @@
 #   FerrarisState           accepted reading per row (plausibility check)
 #   FerrarisAccept<n> [v]   accept value v for row n (default: the last read of that row)
 #   FerrarisReset<n>        forget the accepted value of row n (0 = all rows)
-#   FerrarisLw              LoRaWAN status (no keys)
-#   FerrarisLwSend          one LoRaWAN uplink of the accepted values now (not before the spacing
-#                           matters; duty cycle and running reads still hold it back)
+#   FerrarisLw              LoRaWAN status (no keys; LoRaWAN app installed/too old, joined, last uplink)
+#   FerrarisLwSend          one LoRaWAN uplink of the accepted values now, handed to the LoRaWAN app
+#                           (the spacing does not apply; its duty cycle and running reads still hold it back)
 #
 # Web UI: ferraris_ui.be (loaded at the end of this file) serves /ferraris.
 
@@ -276,6 +277,7 @@ class Ferraris
   def light_hold(tag)
     if self.light_mode() != "read" return 0 end
     self.holds[tag] = true
+    if self.lw != nil self.lw.busy_changed() end   # no LoRaWAN frame during a picture
     if self.lit_t == nil
       self.light_power(true)
       self.lit_t = tasmota.millis()
@@ -292,6 +294,7 @@ class Ferraris
   def light_release(tag)
     if self.holds.contains(tag) self.holds.remove(tag) end
     if size(self.holds) == 0 && self.lit_t != nil self.light_off() end
+    if self.lw != nil self.lw.busy_changed() end
   end
 
   # release tag after ms (timer per tag; a later call replaces it)
@@ -613,6 +616,7 @@ class Ferraris
       return false
     end
     self.busy = true
+    if self.lw != nil self.lw.busy_changed() end   # hold the LoRaWAN radio during the read
     self.err = nil
     self.job = j
     self.t0 = tasmota.millis()
