@@ -1,28 +1,28 @@
 # LoRaWAN 1.0.x OTAA end device (class A, unconfirmed uplinks) on Tasmota's LoRa driver
 #
-# Origin: ameeuw/ulp2berry, examples/lp_uart_sml/lora/lorawan_node.be @347b868 (same author).
-# Changed for the ferraris app (tasmota-extras apps/ferraris), nothing else:
+# Origin: ameeuw/ulp2berry, examples/lp_uart_sml/lora/lorawan_node.be @347b868 (same author), then the
+# ferraris app (tasmota-extras apps/ferraris, branch feat/ferraris-lorawan), now the lorawan app
+# (tasmota-extras apps/lorawan), which owns the only instance and shares it through global.lorawan.
+# Changes since ulp2berry:
 #   - apply_radio(), tx() and uplink() refuse to work outside 433.05-434.79 MHz or above 10 dBm (before:
 #     only the LwRadio command checked this; a state file edited by hand could bypass it)
-#   - `retry`: false = no automatic Join Request retries (the ferraris app times joins itself)
-#   - no LwUplink command (the app sends only accepted meter values)
+#   - no join retries, no commands, no global: the app (lorawan.be) times joins, queues uplinks and
+#     registers the Lw* commands
+#   - the radio is touched only by start() (never by loading the file), the state file is read even
+#     without keys (it also holds the app's on/off switch)
+#   - unconfirmed and confirmed data downlinks are checked (DevAddr, MIC) and decrypted (on_down);
+#     a confirmed downlink sets ACK in the next uplink
 #
 # Needs a Tasmota build with the LoRa driver (USE_SPI_LORA + a radio driver),
 # LoRaOption6 (receive with inverted IQ) and crypto.AES_CBC
 # (USE_BERRY_CRYPTO_AES_CBC). The radio stays in continuous receive with
 # inverted IQ, so the node needs no receive-window timing: the bridge's Join
-# Accept arrives as a LoRaReceived event (raw hex, see LoRaSend4). Other
-# downlinks are counted and ignored.
+# Accept and downlinks arrive as LoRaReceived events (raw hex, see LoRaSend4).
 #
 # Files on the device (keep them out of any repository):
 #   /lorawan_keys.json   {"DevEUI":"<16 hex>","JoinEUI":"<16 hex>","AppKey":"<32 hex>"}, EUIs MSB first
-#   /lorawan_state.json  written by the node: DevNonce, session, FCntUp, radio overrides
-#
-# Commands:
-#   LwNode                 status (session keys only as sha256 prefixes)
-#   LwJoin                 forget the session and join again
-#   LwRadio [{"OutputPower":5}]  show/set radio overrides (433.05-434.79 MHz, max 10 dBm) and apply
-#   LwSelfTest             AES-CMAC (RFC 4493) and LoRaWAN MIC/encryption test vectors
+#   /lorawan_state.json  written by the node: DevNonce, session, FCntUp/FCntDown, radio overrides,
+#                        and the app's "on" switch
 
 import strict
 import global
@@ -36,7 +36,6 @@ class lorawan_node
   static RADIO = {"Region": 3, "Frequency": 433.175, "Bandwidth": 125, "SpreadingFactor": 9, "CodingRate4": 5,
                   "SyncWord": 52, "OutputPower": 2, "PreambleLength": 8, "CrcBytes": 2, "ImplicitHeader": 0}
   static JOIN_WAIT = 9000                    # ms: the bridge answers 5 s after the Join Request
-  static BACKOFF = [30, 60, 120, 300, 600]   # s between join attempts
   static BAND = [433.05, 434.79]             # MHz (EU 433 MHz SRD band), max 10 dBm
   static MAX_DBM = 10
 
@@ -47,30 +46,34 @@ class lorawan_node
   var next_tx                                # millis: duty cycle (10 %) allows the next TX
   var stats
   var on_join                                # function called after a join, or nil
-  var err
-  var retry                                  # false: no automatic join retry (default true)
+  var on_join_fail                           # function called when no Join Accept came, or nil
+  var on_down                                # function (fport, payload, info) for a data downlink, or nil
+  var ack                                    # a confirmed downlink waits for its ACK (next uplink)
+  var err                                    # nil, or why the node cannot work (keys)
 
   def init()
-    self.stats = {"tx": 0, "tx_bytes": 0, "airtime_ms": 0, "joins": 0, "join_req": 0, "rx": 0, "rx_ignored": 0, "mic_fail": 0}
+    self.stats = {"tx": 0, "tx_bytes": 0, "airtime_ms": 0, "joins": 0, "join_req": 0, "rx": 0, "rx_ignored": 0, "mic_fail": 0, "down": 0}
     self.join_tries = 0
     self.next_tx = 0
-    self.retry = true
+    self.ack = false
     self.st = {}
-    self.err = self.load_keys()
-    if self.err != nil
-      log(f"LWN: {self.err}", 1)
-      return
-    end
     self.load_state()
-    tasmota.add_rule("LoRaReceived", def (value, trigger, msg) self.on_rx(value, msg) end, "lorawan_node")
-    self.apply_radio()
+    self.err = self.load_keys()
   end
 
   def deinit() self.stop() end
 
+  # receive (rule) and set the radio; the radio's LoRaConfig sends one empty frame. Returns false if refused.
+  def start()
+    if self.err != nil return false end
+    tasmota.add_rule("LoRaReceived", def (value, trigger, msg) self.on_rx(value, msg) end, "lorawan_node")
+    return self.apply_radio() != nil
+  end
+
   def stop()
     tasmota.remove_rule("LoRaReceived", "lorawan_node")
     tasmota.remove_timer("lw_join")
+    self.joining = nil
   end
 
   # ---- files
@@ -83,6 +86,9 @@ class lorawan_node
   end
 
   def load_keys()
+    self.deveui = nil
+    self.joineui = nil
+    self.appkey = nil
     try
       var f = open(self.KEYS, "r")
       var k = json.load(f.read())
@@ -269,15 +275,14 @@ class lorawan_node
   def join_timeout(dn)
     if self.joining == nil || self.joining[0] != dn return end
     self.joining = nil
-    if !self.retry log("LWN: no Join Accept", 2) return end
-    var b = self.BACKOFF[self.join_tries < size(self.BACKOFF) ? self.join_tries : size(self.BACKOFF) - 1]
     self.join_tries += 1
-    log(f"LWN: no Join Accept, retry in {b} s", 2)
-    tasmota.set_timer(b * 1000, def () self.join() end, "lw_join")
+    log("LWN: no Join Accept", 2)
+    if self.on_join_fail != nil self.on_join_fail() end
   end
 
   def forget()
-    for k:["devaddr", "nwkskey", "appskey", "fcnt", "joinnonce", "netid", "joined"]
+    self.ack = false
+    for k:["devaddr", "nwkskey", "appskey", "fcnt", "fcnt_down", "joinnonce", "netid", "joined"]
       if self.st.contains(k) self.st.remove(k) end
     end
     self.save()
@@ -290,11 +295,44 @@ class lorawan_node
     self.stats["rx"] += 1
     self.stats["rssi"] = msg.find("RSSI")
     self.stats["snr"] = msg.find("SNR")
-    if (b[0] >> 5) == 1 && self.joining != nil && (size(b) == 17 || size(b) == 33)
+    var mt = b[0] >> 5
+    if mt == 1 && self.joining != nil && (size(b) == 17 || size(b) == 33)
       self.accept(b)
+    elif (mt == 3 || mt == 5) && self.joined() && size(b) >= 12
+      self.down(b, msg)
     else
       self.stats["rx_ignored"] += 1
     end
+  end
+
+  # data downlink: MHDR | DevAddr(4) FCtrl FCnt(2) FOpts | [FPort FRMPayload] | MIC(4)
+  def down(b, msg)
+    var n = size(b)
+    var da = b.get(1, 4)
+    if da != self.st["devaddr"] self.stats["rx_ignored"] += 1 return end
+    var fol = b[5] & 0x0F
+    var fc16 = b.get(6, 2)
+    var last = self.st.find("fcnt_down", -1)
+    var fc = ((last < 0 ? 0 : last) & 0xFFFF0000) | fc16         # 32-bit FCntDown from its 16 low bits
+    if last >= 0 && fc <= last fc += 0x10000 end
+    if last >= 0 && fc - last > 16384 self.stats["rx_ignored"] += 1 return end     # MAX_FCNT_GAP
+    if self.frame_mic(bytes(self.st["nwkskey"]), da, fc, 1, b[0 .. n - 5]) != b[n - 4 .. n - 1]
+      self.stats["mic_fail"] += 1
+      log("LWN: downlink MIC mismatch", 3)
+      return
+    end
+    self.st["fcnt_down"] = fc
+    self.save()
+    if (b[0] >> 5) == 5 self.ack = true end
+    self.stats["down"] += 1
+    var i = 8 + fol
+    if i >= n - 4 return end                             # no FPort: MAC commands only (ignored)
+    var fport = b[i]
+    var pl = b[i + 1 .. n - 5]
+    if fport == 0 return end                             # MAC commands in FRMPayload (ignored)
+    pl = self.crypt(bytes(self.st["appskey"]), da, fc, 1, pl)
+    log(f"LWN: downlink FCnt {fc}, port {fport}, {size(pl)} B", 2)
+    if self.on_down != nil self.on_down(fport, pl, {"fcnt": fc, "confirmed": (b[0] >> 5) == 5, "rssi": msg.find("RSSI"), "snr": msg.find("SNR")}) end
   end
 
   def accept(b)
@@ -321,6 +359,8 @@ class lorawan_node
     self.st["nwkskey"] = nwk.tohex()
     self.st["appskey"] = app.tohex()
     self.st["fcnt"] = 0
+    if self.st.contains("fcnt_down") self.st.remove("fcnt_down") end
+    self.ack = false
     self.st["joined"] = tasmota.rtc()["utc"]
     self.save()
     self.joining = nil
@@ -343,7 +383,8 @@ class lorawan_node
     var fc = self.st["fcnt"]
     var key = bytes(self.st["appskey"])
     var m = bytes("40")
-    m.add(da, 4) m.add(0, 1) m.add(fc & 0xFFFF, 2) m.add(fport, 1)
+    m.add(da, 4) m.add(self.ack ? 0x20 : 0, 1) m.add(fc & 0xFFFF, 2) m.add(fport, 1)
+    self.ack = false
     m = m .. self.crypt(key, da, fc, 0, payload)
     m = m .. self.frame_mic(bytes(self.st["nwkskey"]), da, fc, 0, m)
     self.st["fcnt"] = fc + 1
@@ -354,7 +395,7 @@ class lorawan_node
   end
 
   def status()
-    var s = {"joined": self.joined(), "deveui": self.rev(self.deveui).tohex(), "devnonce": self.st.find("devnonce", 0),
+    var s = {"joined": self.joined(), "deveui": self.deveui != nil ? self.rev(self.deveui).tohex() : nil, "devnonce": self.st.find("devnonce", 0),
              "joining": self.joining != nil, "stats": self.stats, "radio": self.radio(), "next_tx_ms": self.tx_wait()}
     if self.err != nil s["error"] = self.err end
     if self.joined()
@@ -387,34 +428,4 @@ class lorawan_node
   end
 end
 
-var lw = lorawan_node()
-global.lorawan = lw
-
-tasmota.add_cmd("LwNode", def (cmd, idx, payload) tasmota.resp_cmnd(json.dump({"LwNode": global.lorawan.status()})) end)
-tasmota.add_cmd("LwJoin", def (cmd, idx, payload)
-  global.lorawan.forget()
-  global.lorawan.joining = nil
-  global.lorawan.join()
-  tasmota.resp_cmnd('{"LwJoin":"started"}')
-end)
-tasmota.add_cmd("LwRadio", def (cmd, idx, payload, payload_json)
-  var n = global.lorawan
-  if type(payload_json) == 'instance'
-    var o = n.st.find("radio", {})
-    for k:payload_json.keys() o[k] = payload_json[k] end
-    var r = {}
-    for k:n.RADIO.keys() r[k] = n.RADIO[k] end
-    for k:o.keys() r[k] = o[k] end
-    if r["Frequency"] < 433.05 || r["Frequency"] > 434.79 || r["OutputPower"] > 10
-      tasmota.resp_cmnd('{"LwRadio":"refused: 433.05-434.79 MHz, max 10 dBm"}')
-      return
-    end
-    n.st["radio"] = o
-    n.save()
-    n.apply_radio()
-  end
-  tasmota.resp_cmnd(json.dump({"LwRadio": n.radio()}))
-end)
-tasmota.add_cmd("LwSelfTest", def (cmd, idx, payload) tasmota.resp_cmnd(json.dump({"LwSelfTest": lorawan_node.selftest()})) end)
-
-return lw
+return lorawan_node
