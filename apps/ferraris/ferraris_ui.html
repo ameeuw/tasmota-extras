@@ -110,6 +110,15 @@ html{scroll-padding-bottom:90px}
 #fsv.on #frq{margin-top:8px}
 #fdirty:not(:empty)::before{content:'';display:inline-block;width:9px;height:9px;margin-right:7px;border-radius:5px;background:var(--fw)}
 #fdirty{font-weight:600}
+.fsub{grid-column:1/-1;margin:6px 0 -4px;font-size:14px;font-weight:700}
+.fpr{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:12px;margin:12px 0 0}
+.acr{padding:10px 0;border-top:1px solid var(--fb)}.acr:first-child{border-top:0;padding-top:0}
+.ach{display:flex;flex-wrap:wrap;align-items:baseline;gap:4px 10px}
+.acv{font:700 24px/1.2 var(--mo);letter-spacing:1px}
+.acs{display:inline-block;padding:0 7px;font-size:12px;font-weight:700;line-height:20px}
+.acw{margin-top:4px;font-size:14px}
+.acx{margin-top:8px;padding:10px 12px;border-radius:8px;background:var(--fn)}
+.acx .bar{margin-top:8px}.acx small{margin-top:6px}.acx input{max-width:12em;font-family:var(--mo);letter-spacing:2px}
 @media(pointer:coarse){#fer button,#fer input,#fer select{min-height:44px}#fer input[type=checkbox]{width:24px;height:24px;min-height:0}}
 </style>
 <div id=fer>
@@ -168,7 +177,12 @@ it is never sent to this device.</div>
 <h3 class=fh><i>4</i>Settings</h3>
 <div class=fg>
 <label class="ff fw">Read the meter automatically every<span class=fu><input type=number id=fauto min=0 step=10>seconds</span><small>0 = off. Starts 60 s after the device boots.</small></label>
+<div class=fsub>Checking new readings</div>
+<label class=ff>Unit of the last drum<select id=funit><option value=1000>1 kWh</option><option value=100>0.1 kWh</option><option value=10>0.01 kWh</option><option value=1>0.001 kWh (1 Wh)</option><option value=x>other</option></select><small>What one step of the rightmost drum is worth (usually the red decimal drum: 0.1 kWh).</small></label>
+<label class=ff id=funitl hidden>Wh per step of the last drum<span class=fu><input type=number id=funitx min=0.001 max=100000 step=any>Wh</span></label>
 </div>
+<div id=fpr class=fpr></div>
+<div class=fsm style='margin-top:6px'>A new reading is accepted only if it is plausible: not lower than before (for a register that only counts up) and not more than the maximum power can add in the time since the last accepted value.</div>
 <details><summary>Advanced</summary>
 <div class=fg style='margin:0'>
 <label class=ff>Confidence threshold<input type=number id=fthr min=0 max=1 step=0.05><small>0 to 1. Below it a digit counts as uncertain; the reading keeps the last good value for it.</small></label>
@@ -178,6 +192,13 @@ it is never sent to this device.</div>
 <label class="fk fw"><input type=checkbox id=fbgr><span>BGR input<small>Feeds the reader blue-green-red instead of red-green-blue.</small></span></label>
 <label class=ff>Light<select id=flight><option value=read>Only while reading</option><option value=on>Always on</option><option value=none>Do not control</option></select><small>The Tasmota light (LED strip). Only while reading: on for each picture (readings, test reads, Take picture), off otherwise. Takes effect when saved.</small></label>
 <label class=ff>Light settle time<span class=fu><input type=number id=flms min=0 max=10000 step=100>ms</span><small>Wait after the light goes on, so the camera's exposure settles before the picture.</small></label>
+<div class=fsub>Plausibility check</div>
+<label class="fk fw"><input type=checkbox id=fplaus><span>Check new readings before accepting them<small>Off: no accepted reading is kept, the app only reports what it read (as before).</small></span></label>
+<label class=ff>Confirm a new value with<span class=fu><input type=number id=fconf min=1 max=50 step=1>reads</span><small>Matching reads in a row before a new value is accepted.</small></label>
+<label class=ff>At start and after changes<span class=fu><input type=number id=fconfn min=1 max=50 step=1>reads</span><small>For the first value, after the boxes were changed, and after more than 24 h without a confirmed value.</small></label>
+<label class="fk fw"><input type=checkbox id=freb><span>Correct a wrong accepted value automatically<small>If the readings keep disagreeing with the accepted value in the same way for the time and number of reads below, they replace it (marked "corrected").</small></span></label>
+<label class=ff>Correct after<span class=fu><input type=number id=frebh min=1 max=8760 step=1>hours</span></label>
+<label class=ff>and at least<span class=fu><input type=number id=frebn min=2 max=10000 step=1>reads</span></label>
 </div>
 <div id=fsc class=fnt hidden>The boxes were scaled to the new frame size. <button class=q id=fbSc>Keep the old pixel positions</button></div>
 </details>
@@ -188,6 +209,13 @@ it is never sent to this device.</div>
 <div class=bar><span id=fdirty></span><span class=sp></span><button class=p id=fbSave>Save</button><button class=q id=fbRev>Revert</button></div>
 <div id=frq class=bar hidden><b>Discard unsaved changes?</b><button class=d id=fbRevY>Discard changes</button><button class=q id=fbRevN>Keep editing</button></div>
 <div id=fm5></div>
+</div>
+<div class=fc id=facc>
+<h3 class=fh>Accepted reading</h3>
+<div class=fsm>The last reading that passed the check, per register. Only accepted values are passed on.</div>
+<div id=faccl style='margin-top:10px'>-</div>
+<div class=bar><button class=q id=fbAcc>Refresh</button></div>
+<div id=fm6></div>
 </div>
 <div class=fc>
 <h3 class=fh>Last reading</h3>
@@ -238,6 +266,8 @@ one short sentence in "problems". Leave "problems" empty when there are none.
 (function(){
 var M={6:[320,240],8:[400,296],10:[640,480],11:[800,600]};
 var C=null,B=[],S=-1,FW=640,FH=480,N=['I','II'],dirty=false,busy=false,drag=null,seq=0,thr=0.6;
+var PD={plaus:true,unit_wh:100,max_kw:30,dir:'up',rebase:true,rebase_h:12,rebase_n:30,confirm:3,confirm_new:5}; // defaults (as on the device)
+var PR={kw:[],dir:[]},ACC=null,AUNIT=100,AQ=null; // per-row settings in the editor; accepted state; open question {k:'acc'|'rst',i}
 function $(i){return document.getElementById(i)}
 function msg(t,e,at){var m=$('fmsg');if(at)$(at).appendChild(m);m.textContent=t||'';m.className=e==2?'ok':e?'err':''}
 function setDirty(d){dirty=d;$('fdirty').textContent=d?'unsaved changes':'';$('fsv').classList.toggle('on',d&&!LV);if(!d)$('frq').hidden=true} // no floating Save while a proposal waits for its check
@@ -266,8 +296,12 @@ function body(){
  return {rois:o.map(function(i){var b=B[i];return [b.x,b.y,b.w,b.h]}),rows:counts(),names:N.slice(),
   mode:+$('fmode').value,frames:+$('fframes').value||1,bgr:$('fbgr').checked,
   thr:+$('fthr').value,auto:Math.max(0,Math.round(+$('fauto').value||0)),
-  light:$('flight').value,light_ms:Math.max(0,Math.min(10000,Math.round(+$('flms').value||0)))};
+  light:$('flight').value,light_ms:Math.max(0,Math.min(10000,Math.round(+$('flms').value||0))),
+  plaus:$('fplaus').checked,unit_wh:unitWh(),max_kw:N.map(function(n,i){return num(PR.kw[i])}),dir:N.map(function(n,i){return PR.dir[i]||'up'}),
+  rebase:$('freb').checked,rebase_h:num($('frebh').value),rebase_n:num($('frebn').value),confirm:num($('fconf').value),confirm_new:num($('fconfn').value)};
 }
+function num(v){return v===''||v==null||isNaN(+v)?null:+v} // empty -> null: the device says what is wrong
+function unitWh(){return $('funit').value=='x'?num($('funitx').value):+$('funit').value}
 function fromCfg(c){
  C=c;N=(c.names&&c.names.length?c.names:['I','II']).map(String);
  var rows=c.rows||[c.rois.length],k=0;B=[];
@@ -278,6 +312,7 @@ function fromCfg(c){
  $('fthr').value=c.thr!=null?c.thr:0.6;thr=+$('fthr').value;
  $('fauto').value=c.auto||0;$('fmode').value=c.mode;$('fframes').value=c.frames||1;$('fbgr').checked=!!c.bgr;
  $('flight').value=c.light||'read';$('flms').value=c.light_ms!=null?c.light_ms:2500;lightUi();
+ plausFrom(c);
  $('fnames').value=N.join(',');
  var d=M[c.mode]||[640,480];FW=d[0];FH=d[1];
  S=B.length?0:-1;setDirty(false);scOff();llmEnd();render();
@@ -396,9 +431,90 @@ $('fbSc').onclick=function(){
 };
 $('fnames').onchange=function(){
  var a=this.value.split(',').map(function(s){return s.trim()}).filter(function(s){return s});
- if(!a.length)a=['I'];N=a;B.forEach(function(b){if(b.r>=N.length)b.r=N.length-1});renorm();changed();render();
+ if(!a.length)a=['I'];N=a;B.forEach(function(b){if(b.r>=N.length)b.r=N.length-1});renorm();prRender();changed();render();
 };
-['fthr','fauto','fframes','fbgr','flight','flms'].forEach(function(i){$(i).addEventListener('change',function(){if(i=='fthr')thr=+this.value;if(i=='flight')lightUi();setDirty(true)})});
+['fthr','fauto','fframes','fbgr','flight','flms','funit','funitx','fplaus','freb','frebh','frebn','fconf','fconfn'].forEach(function(i){$(i).addEventListener('change',function(){if(i=='fthr')thr=+this.value;if(i=='flight')lightUi();if(i=='funit'||i=='fplaus'||i=='freb')plausUi();setDirty(true)})});
+$('fpr').addEventListener('change',function(e){var f=e.target.dataset.f,i=+e.target.dataset.i;if(!f)return;if(f=='kw')PR.kw[i]=e.target.value;else PR.dir[i]=e.target.value;setDirty(true)});
+// ---------------------------------------------------------------- plausibility settings
+function pv(c,k,i){var v=c[k];if(Array.isArray(v))v=v[i];return v==null?PD[k]:v} // value of c, else the default (old configs)
+function plausFrom(c){
+ var u=pv(c,'unit_wh');
+ if([1000,100,10,1].indexOf(+u)>=0){$('funit').value=String(+u);$('funitx').value=''}else{$('funit').value='x';$('funitx').value=u}
+ PR={kw:N.map(function(n,i){return String(pv(c,'max_kw',i))}),dir:N.map(function(n,i){return pv(c,'dir',i)})};
+ $('fplaus').checked=pv(c,'plaus')!==false;$('freb').checked=pv(c,'rebase')!==false;
+ $('frebh').value=pv(c,'rebase_h');$('frebn').value=pv(c,'rebase_n');$('fconf').value=pv(c,'confirm');$('fconfn').value=pv(c,'confirm_new');
+ AUNIT=+u||100;prRender();plausUi();
+}
+function prRender(){ // one maximum power and one direction per register
+ var h='';
+ N.forEach(function(n,i){
+  if(PR.kw[i]==null)PR.kw[i]=String(PD.max_kw);if(!PR.dir[i])PR.dir[i]='up';
+  h+='<label class=ff>Maximum power, register '+esc(n)+'<span class=fu><input type=number data-f=kw data-i='+i+' min=0.01 max=10000 step=any value="'+esc(PR.kw[i])+'">kW</span><small>The highest load this register can see (default 30 kW).</small></label>'+
+   '<label class=ff>Direction, register '+esc(n)+'<select data-f=dir data-i='+i+'><option value=up'+(PR.dir[i]=='up'?' selected':'')+'>Counts up only</option><option value=both'+(PR.dir[i]=='both'?' selected':'')+'>Up and down</option></select><small>Up and down: the value may also decrease.</small></label>';
+ });
+ $('fpr').innerHTML=h;
+}
+function plausUi(){
+ var on=$('fplaus').checked;$('funitl').hidden=$('funit').value!='x';
+ Array.prototype.forEach.call(document.querySelectorAll('#fpr input,#fpr select,#funit,#funitx,#fconf,#fconfn,#freb'),function(e){e.disabled=!on});
+ $('frebh').disabled=$('frebn').disabled=!on||!$('freb').checked;
+}
+function esc(s){return String(s).replace(/[&<>"']/g,function(c){return '&#'+c.charCodeAt(0)+';'})}
+// ---------------------------------------------------------------- accepted reading
+var WHY={read_error:'The last read failed.',no_time:'The device clock is not set (no time server), so no value can be accepted.',
+ uncertain:'Not every digit was recognised with enough confidence.',last_drum_moving:'The last drum is turning between two digits.',
+ jitter:'The read is one step below the accepted value (the last drum moving back and forth).',
+ decrease:'The read is lower than the accepted value, and this register only counts up.',
+ rate:'The read is further from the accepted value than the maximum power allows for the time since it was confirmed.'};
+var HOW={bootstrap:'first value, confirmed by several matching reads',normal:'confirmed by matching reads',floor:'lower bound while the last drum turned',
+ manual:'accepted by hand',rebase:'corrected automatically: the readings disagreed with the old value for a long time'};
+function kwh(v){if(v==null)return '-';var d=Math.max(0,Math.min(3,Math.round(3-Math.log10(AUNIT))));if(AUNIT!=Math.pow(10,Math.round(Math.log10(AUNIT))))d=3;return (v*AUNIT/1000).toFixed(d)+' kWh'}
+function ago(s){if(s==null)return '';s=Math.max(0,s);return s<90?Math.round(s)+' s ago':s<5400?Math.round(s/60)+' min ago':s<172800?Math.round(s/3600)+' h ago':Math.round(s/86400)+' days ago'}
+function pad(v,n){v=String(v);while(v.length<n)v='0'+v;return v}
+function when(t){return t?new Date(t*1000).toLocaleString():'-'}
+function accShow(a){
+ if(a!==undefined)ACC=a;a=ACC;var el=$('faccl');
+ if(a===null){el.innerHTML='<div class=fsm>The plausibility check is off (Settings, Advanced).</div>';return}
+ if(!a){el.textContent='-';return}
+ var h='';
+ a.forEach(function(r,i){
+  var st=r.state,c='fnc',w='';
+  if(st=='ok'){c='fok';w=r.reason=='manual'?'Accepted by hand.':r.reason=='rebase'?'Corrected automatically with this read.':'The latest read agrees.'}
+  else if(st=='pending'){c='flo';w=(r.value==null?'First value ':'New value ')+(r.cand!=null?pad(r.cand,(r.raw||'').length):'')+' waits for confirmation: '+r.k+' of '+r.n+' matching reads.'}
+  else if(st=='held'){c='flo';w='Latest read held back: '+(WHY[r.reason]||r.reason)}
+  else if(st=='rejected'){c='fbad';w='Latest read rejected'+(r.cand!=null?' ('+esc(r.raw)+')':'')+': '+(WHY[r.reason]||r.reason)+(r.contrary>1?' '+r.contrary+' reads in a row disagree.':'')}
+  else w='No read since the device started.';
+  var lab={ok:'ok',pending:'pending '+(r.k||0)+' of '+(r.n||0),held:'held',rejected:'rejected',none:'waiting'}[st]||st;
+  h+='<div class=acr data-i='+i+'><div class=ach><b>'+esc(r.name)+'</b><span class=acv>'+kwh(r.value)+'</span><span class="acs '+c+'">'+lab+'</span>'+
+   (r.corrected?'<span class="acs flo">corrected</span>':'')+'</div>'+
+   '<div class=fsm>'+(r.value==null?'No accepted value yet.':'Since '+when(r.since)+(r.how&&HOW[r.how]?' ('+HOW[r.how]+')':'')+'; last confirmed '+ago(r.age)+'.')+
+   ' Last read: <b style="font-family:var(--mo)">'+(r.raw!=null?esc(r.raw):'-')+'</b>'+(r.rejects?', '+r.rejects+' rejected since start':'')+'.</div>'+
+   '<div class=acw>'+w+'</div>'+
+   '<div class=bar><button data-a=acc data-i='+i+'>Accept current reading</button><button class=q data-a=rst data-i='+i+'>Reset</button></div>';
+  if(AQ&&AQ.i==i&&AQ.k=='acc')h+='<div class=acx><label class=ff>Value shown on the meter, register '+esc(r.name)+' (all digits)<input type=text inputmode=numeric autocomplete=off id=faccv value="'+esc(AQ.v)+'"></label>'+
+   '<small>Compare it with the meter display first. It replaces the accepted value now.</small><div class=bar><button class=p id=faccY>Accept this value</button><button class=q id=faccN>Cancel</button></div></div>';
+  if(AQ&&AQ.i==i&&AQ.k=='rst')h+='<div class=acx><b>Forget the accepted value of register '+esc(r.name)+'?</b><small>The next value is accepted after '+esc($('fconfn').value||5)+' matching reads.</small>'+
+   '<div class=bar><button class=d id=frstY>Reset</button><button class=q id=frstN>Keep it</button></div></div>';
+  h+='</div>';
+ });
+ el.innerHTML=h;
+}
+$('faccl').addEventListener('click',function(e){
+ var b=e.target.closest('button');if(!b||!ACC)return;var i=+b.dataset.i,a=b.dataset.a;
+ if(a=='acc'){var r=ACC[i];AQ={k:'acc',i:i,v:r.raw||''};accShow();var x=$('faccv');if(x){x.focus();x.select()}msg('',0,'fm6');return}
+ if(a=='rst'){AQ={k:'rst',i:i};accShow();msg('',0,'fm6');return}
+ if(b.id=='faccN'||b.id=='frstN'){AQ=null;accShow();return}
+ if(b.id=='faccY'){var v=$('faccv').value.trim(),q=AQ;
+  if(!/^[0-9]+$/.test(v)){msg('Enter the digits shown on the meter (no "?").',1,'fm6');return}
+  api('/fer_acc',{row:q.i,value:v}).then(function(r){if(r.err)throw new Error(r.err);AQ=null;accShow(r.acc);msg('Register '+ACC[q.i].name+': '+v+' accepted.',2,'fm6')})
+  .catch(function(e){msg('Accept failed: '+e.message,1,'fm6')});return}
+ if(b.id=='frstY'){var q2=AQ;
+  api('/fer_reset',{row:q2.i}).then(function(r){if(r.err)throw new Error(r.err);AQ=null;accShow(r.acc);msg('Register '+ACC[q2.i].name+': accepted value reset.',2,'fm6')})
+  .catch(function(e){msg('Reset failed: '+e.message,1,'fm6')})}
+});
+$('fbAcc').onclick=function(){ // the area is filled at page load, after test reads and after each action
+ api('/fer_st').then(function(s){AQ=null;accShow(s.acc);if(!busy)showLast(s.last);msg('',0,'fm6')}).catch(function(e){msg('Refresh failed: '+e.message,1,'fm6')});
+};
 window.addEventListener('resize',render);
 // ---------------------------------------------------------------- test read
 function showLast(l){
@@ -459,7 +575,7 @@ $('fbTest').onclick=function(){
  thr=b.thr;busy=true;$('fbTest').disabled=true;msg('starting test read...',0,'fm3');
  runTest(b,function(t){$('fres').textContent=t}).then(function(s){
   msg('test read done, heap '+Math.round(s.heap/1024)+' KB',0,'fm3');
-  showTest(s.test,objs,{seq:s.seq,rows:b.rows});showLast(s.last);
+  showTest(s.test,objs,{seq:s.seq,rows:b.rows});showLast(s.last);if(!AQ)accShow(s.acc);
  }).catch(function(e){msg('test read failed: '+e.message,1,'fm3');$('fres').textContent=''})
  .then(function(){busy=false;$('fbTest').disabled=false});
 };
@@ -797,6 +913,6 @@ Object.keys(PROV).forEach(function(k){var o=document.createElement('option');o.v
 $('flProv').onchange();
 // ---------------------------------------------------------------- start
 api('/fer_cfg').then(function(r){fromCfg(r.cfg);snap()}).catch(function(e){msg('config: '+e.message,1,'fm1')});
-api('/fer_st').then(function(s){seq=s.seq;showLast(s.last);if(s.busy)msg('a read is running',0,'fm3')}).catch(function(){});
+api('/fer_st').then(function(s){seq=s.seq;showLast(s.last);accShow(s.acc);if(s.busy)msg('a read is running',0,'fm3')}).catch(function(){});
 })();
 </script>
