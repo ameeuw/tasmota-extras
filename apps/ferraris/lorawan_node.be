@@ -1,5 +1,12 @@
 # LoRaWAN 1.0.x OTAA end device (class A, unconfirmed uplinks) on Tasmota's LoRa driver
 #
+# Origin: ameeuw/ulp2berry, examples/lp_uart_sml/lora/lorawan_node.be @347b868 (same author).
+# Changed for the ferraris app (tasmota-extras apps/ferraris), nothing else:
+#   - apply_radio(), tx() and uplink() refuse to work outside 433.05-434.79 MHz or above 10 dBm (before:
+#     only the LwRadio command checked this; a state file edited by hand could bypass it)
+#   - `retry`: false = no automatic Join Request retries (the ferraris app times joins itself)
+#   - no LwUplink command (the app sends only accepted meter values)
+#
 # Needs a Tasmota build with the LoRa driver (USE_SPI_LORA + a radio driver),
 # LoRaOption6 (receive with inverted IQ) and crypto.AES_CBC
 # (USE_BERRY_CRYPTO_AES_CBC). The radio stays in continuous receive with
@@ -14,7 +21,6 @@
 # Commands:
 #   LwNode                 status (session keys only as sha256 prefixes)
 #   LwJoin                 forget the session and join again
-#   LwUplink <port> <hex>  send one unconfirmed uplink
 #   LwRadio [{"OutputPower":5}]  show/set radio overrides (433.05-434.79 MHz, max 10 dBm) and apply
 #   LwSelfTest             AES-CMAC (RFC 4493) and LoRaWAN MIC/encryption test vectors
 
@@ -31,6 +37,8 @@ class lorawan_node
                   "SyncWord": 52, "OutputPower": 2, "PreambleLength": 8, "CrcBytes": 2, "ImplicitHeader": 0}
   static JOIN_WAIT = 9000                    # ms: the bridge answers 5 s after the Join Request
   static BACKOFF = [30, 60, 120, 300, 600]   # s between join attempts
+  static BAND = [433.05, 434.79]             # MHz (EU 433 MHz SRD band), max 10 dBm
+  static MAX_DBM = 10
 
   var deveui, joineui, appkey                # bytes; EUIs in LoRaWAN byte order (LSB first)
   var st                                     # persistent state
@@ -40,11 +48,13 @@ class lorawan_node
   var stats
   var on_join                                # function called after a join, or nil
   var err
+  var retry                                  # false: no automatic join retry (default true)
 
   def init()
     self.stats = {"tx": 0, "tx_bytes": 0, "airtime_ms": 0, "joins": 0, "join_req": 0, "rx": 0, "rx_ignored": 0, "mic_fail": 0}
     self.join_tries = 0
     self.next_tx = 0
+    self.retry = true
     self.st = {}
     self.err = self.load_keys()
     if self.err != nil
@@ -176,9 +186,24 @@ class lorawan_node
     return r
   end
 
+  # nil if the radio settings r are inside the band and power limit, else the reason
+  def radio_err(r)
+    var f = r.find("Frequency")
+    var p = r.find("OutputPower")
+    if (type(f) != 'real' && type(f) != 'int') || f < self.BAND[0] || f > self.BAND[1] return "frequency outside 433.05-434.79 MHz" end
+    if type(p) != 'int' || p > self.MAX_DBM return "output power above 10 dBm" end
+    return nil
+  end
+
   # receive with inverted IQ, raw (hex) LoRaReceived, then the radio settings.
-  # LoRaConfig sends one empty frame to restart the receiver.
+  # LoRaConfig sends one empty frame to restart the receiver (with the new settings).
   def apply_radio()
+    var e = self.radio_err(self.radio())
+    if e != nil
+      self.err = "radio refused: " + e
+      log("LWN: " + self.err, 1)
+      return nil
+    end
     tasmota.cmd("LoRaOption6 1", true)
     tasmota.cmd("LoRaSend4", true)
     var r = tasmota.cmd("LoRaConfig " + json.dump(self.radio()), true)
@@ -202,6 +227,7 @@ class lorawan_node
 
   # send a PHY payload, keeping 10 % duty cycle; false if too early
   def tx(phy)
+    if self.radio_err(self.radio()) != nil return false end
     var now = tasmota.millis()
     if self.next_tx != 0 && now < self.next_tx return false end
     var t = self.airtime(size(phy))
@@ -243,6 +269,7 @@ class lorawan_node
   def join_timeout(dn)
     if self.joining == nil || self.joining[0] != dn return end
     self.joining = nil
+    if !self.retry log("LWN: no Join Accept", 2) return end
     var b = self.BACKOFF[self.join_tries < size(self.BACKOFF) ? self.join_tries : size(self.BACKOFF) - 1]
     self.join_tries += 1
     log(f"LWN: no Join Accept, retry in {b} s", 2)
@@ -310,6 +337,7 @@ class lorawan_node
   def uplink(fport, payload)
     if !self.joined() return "not joined" end
     if fport < 1 || fport > 223 return "bad port" end
+    if self.radio_err(self.radio()) != nil return "radio refused" end
     if self.tx_wait() > 0 return "duty cycle" end
     var da = self.st["devaddr"]
     var fc = self.st["fcnt"]
@@ -368,11 +396,6 @@ tasmota.add_cmd("LwJoin", def (cmd, idx, payload)
   global.lorawan.joining = nil
   global.lorawan.join()
   tasmota.resp_cmnd('{"LwJoin":"started"}')
-end)
-tasmota.add_cmd("LwUplink", def (cmd, idx, payload)
-  var a = string.split(payload, " ")
-  var e = size(a) == 2 ? global.lorawan.uplink(int(a[0]), bytes(a[1])) : "usage: LwUplink <port> <hex>"
-  tasmota.resp_cmnd(json.dump({"LwUplink": e == nil ? "sent" : e}))
 end)
 tasmota.add_cmd("LwRadio", def (cmd, idx, payload, payload_json)
   var n = global.lorawan
