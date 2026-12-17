@@ -12,10 +12,14 @@
 #                             202 {"wait":ms}; ask again after that time for the lit picture
 #   POST /fer_test  j=<json>  start an async test read with unsaved settings:
 #                             {"rois":[[x,y,w,h]..],"rows":[..],"mode":10,"frames":1,"bgr":false,"thr":0.6}
-#   GET  /fer_st              progress / result: {"busy","i","n","el","seq","err","heap","test","last"}
+#   GET  /fer_st              progress / result: {"busy","i","n","el","seq","err","heap","test","last",
+#                             "acc" (accepted reading per row, null if the check is off),"st_writes"}
 #   GET  /fer_crops.bmp       20x32 crops the model saw in the last test read (image/bmp)
 #   POST /fer_save  j=<json>  write /ferraris.json (rois, rows, names, mode, frames, bgr, thr, auto,
-#                             light, light_ms)
+#                             light, light_ms, plus the plausibility keys plaus, unit_wh, max_kw, dir,
+#                             rebase, rebase_h, rebase_n, confirm, confirm_new)
+#   POST /fer_acc   j=<json>  {"row":0,"value":"059505"}: accept a value by hand -> {"acc":[..]} or {"err"}
+#   POST /fer_reset j=<json>  {"row":0} (or -1 = all rows): forget the accepted value -> {"acc":[..]}
 
 import webserver
 import json
@@ -41,6 +45,8 @@ class FerrarisUI
     webserver.on("/fer_st", / -> self.h_st(), webserver.HTTP_GET)
     webserver.on("/fer_crops.bmp", / -> self.h_crops(), webserver.HTTP_GET)
     webserver.on("/fer_save", / -> self.h_save(), webserver.HTTP_POST)
+    webserver.on("/fer_acc", / -> self.h_acc(), webserver.HTTP_POST)
+    webserver.on("/fer_reset", / -> self.h_reset(), webserver.HTTP_POST)
   end
 
   def send_json(s, code)
@@ -81,7 +87,10 @@ class FerrarisUI
 
   def cfg_json()
     var c = self.f.cfg
-    return json.dump({"cfg": c, "src": self.f.cfg_src, "auto_s": self.f.auto_s, "busy": self.f.busy})
+    import global
+    # pset: effective plausibility settings (defaults for keys an older ferraris.json does not have)
+    var ps = global.FerrarisPlaus.settings(c, size(c["rows"]))
+    return json.dump({"cfg": c, "src": self.f.cfg_src, "auto_s": self.f.auto_s, "busy": self.f.busy, "pset": ps})
   end
 
   def h_cfg()
@@ -166,6 +175,13 @@ class FerrarisUI
       var lw = int(p["light_ms"])
       o["light_ms"] = lw < 0 ? 0 : (lw > 10000 ? 10000 : lw)
     end
+    import global
+    var pv = global.FerrarisPlaus.validate(p, size(rows))
+    if pv[1] != nil
+      self.send_json(json.dump({"err": pv[1]}))
+      return nil
+    end
+    for k : pv[0].keys() o[k] = pv[0][k] end
     return o
   end
 
@@ -190,7 +206,8 @@ class FerrarisUI
     var n = f.job != nil ? size(f.job["rois"]) : 0
     var st = {"busy": f.busy, "test_run": f.job != nil && f.job["test"], "i": f.idx, "n": n,
               "el": f.busy ? tasmota.millis() - f.t0 : 0, "seq": f.test_seq, "err": f.err,
-              "heap": tasmota.get_free_heap(), "auto_s": f.auto_s, "test": f.test, "last": f.last}
+              "heap": tasmota.get_free_heap(), "auto_s": f.auto_s, "test": f.test, "last": f.last,
+              "acc": f.plaus_status(), "st_writes": f.st_writes}
     self.send_json(json.dump(st))
   end
 
@@ -221,6 +238,8 @@ class FerrarisUI
     if changed self.f.good = [] end
     self.f.save_cfg()
     if self.f.light_mode() != lm self.f.light_apply() end
+    self.f.plaus_apply()                         # settings; rows changed -> accepted values reset
+    if changed && self.f.plaus != nil self.f.plaus.reconfigured() self.f.plaus_persist() end
     var a = int(c["auto"])
     if a != self.f.auto_s
       # first read after one interval (FerrarisAuto reads at once; not wanted inside a handler)
@@ -229,6 +248,33 @@ class FerrarisUI
       if a > 0 tasmota.set_timer(a * 1000, / -> self.f.auto_tick(), "ferraris_auto") end
     end
     self.send_json(self.cfg_json())
+  end
+
+  # body j=<json> as a map, or nil (answered)
+  def arg_map()
+    var p = webserver.has_arg("j") ? json.load(webserver.arg("j")) : nil
+    if !isinstance(p, map) self.send_json('{"err":"bad json"}') return nil end
+    return p
+  end
+
+  def h_acc()
+    if !webserver.check_privileged_access() return nil end
+    var p = self.arg_map()
+    if p == nil return nil end
+    var v = p.find("value")
+    var e = self.f.accept_row(int(p.find("row", -1)), v != nil ? str(v) : nil)
+    if e != nil return self.send_json(json.dump({"err": e})) end
+    self.send_json(json.dump({"acc": self.f.plaus_status()}))
+  end
+
+  def h_reset()
+    if !webserver.check_privileged_access() return nil end
+    var p = self.arg_map()
+    if p == nil return nil end
+    var i = int(p.find("row", -2))
+    var e = self.f.reset_rows(i == -1 ? nil : i)
+    if e != nil return self.send_json(json.dump({"err": e})) end
+    self.send_json(json.dump({"acc": self.f.plaus_status()}))
   end
 end
 

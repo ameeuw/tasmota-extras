@@ -16,11 +16,13 @@ commands), and it does not run on firmware built with the Berry `cam` module.
 |---|---|---|
 | `autoexec.be` | yes | entry point; loads `ferraris.be` from the archive (or from `/` when installed as loose files) |
 | `ferraris.be` | yes | the app: camera, crops, TFL inference, commands, MQTT result |
+| `ferraris_plaus.be` | yes | plausibility check of the readings (pure Berry, no Tasmota calls), see [Accepted reading](#accepted-reading-plausibility-check) |
 | `ferraris_ui.be` | yes | web UI driver and routes (`/ferraris`, `/fer_*`) |
 | `ferraris_ui.html` | yes | the page (inline CSS/JS, no CDN; includes the LLM auto-configuration and its prompt), streamed from the archive in 1 KB chunks |
 | `ferraris_default.json` | yes | bundled default config; **the ROIs are for one specific meter/camera mounting** and only an example |
 | `manifest.json` | yes | name/version for Tasmota's Extension Manager |
 | `tools/rgb2png.py`, `tools/draw_rois.py` | no | desktop helpers to inspect `FerrarisSnap` output (need Pillow) |
+| `test/` | no | host tests (native Berry), see [Host tests](#host-tests) |
 | model `dig-class11_2000_s2_q.tflite` | **no** | must be uploaded separately, see [Model](#model) |
 
 ## Firmware requirements
@@ -93,6 +95,7 @@ model buffer, so restart the device instead. For the same reason, use `Restart 1
 | model | `/<model>` on the FS root first, then inside the archive |
 | UI page | `ferraris_ui.html` inside the archive (loose: `/ferraris_ui.html`) |
 | `FerrarisSnap` output | `/ferraris_snap.jpg`, `/ferraris_crops.rgb` |
+| accepted values (plausibility check) | `/ferraris_state.json` (FS root), only while a value is accepted |
 
 To start over with the bundled defaults, delete `/ferraris.json` and restart.
 
@@ -104,10 +107,14 @@ To start over with the bundled defaults, delete `/ferraris.json` and restart.
 | `FerrarisLast` | last result: `{"Ferraris":{"rows":["036249","20980N"],"raw":[...],"digits":[...],"conf":[%...],"unc":[...],"ms":...,"time":...}}` |
 | `FerrarisSnap` | writes `/ferraris_snap.jpg` (sensor JPEG) and `/ferraris_crops.rgb` (raw RGB888 mosaic of the exact model inputs, (n*20)x32). With light mode `read` it answers `{"FerrarisSnap":{"wait":ms}}`, takes the pictures once the light has settled and logs the result |
 | `FerrarisRois [json]` | show or replace the ROI list `[[x,y,w,h],...]` (saved) |
-| `FerrarisSet {"k":v,...}` | change `mode`, `frames`, `bgr`, `rows`, `names`, `thr`, `auto`, `model`, `light`, `light_ms` (saved) |
+| `FerrarisSet {"k":v,...}` | change `mode`, `frames`, `bgr`, `rows`, `names`, `thr`, `auto`, `model`, `light`, `light_ms` and the plausibility keys (saved) |
 | `FerrarisAuto <s>` | read every s seconds, 0 = off (runtime only; the persistent interval is `auto`) |
+| `FerrarisState` | accepted reading per row, see [Accepted reading](#accepted-reading-plausibility-check) |
+| `FerrarisAccept<n> [digits]` | accept a value for row n (1 = first row) by hand, e.g. `FerrarisAccept1 059506`; without digits the last read of that row (refused if a digit was uncertain) |
+| `FerrarisReset<n>` | forget the accepted value of row n; `FerrarisReset0` = all rows (note: `FerrarisReset` without a number is row 1) |
 
 In the result:
+- `accepted` (only while the plausibility check is on): the accepted reading per row, see below;
 - `rows` uses the last good value for uncertain digits;
 - `raw` is what the model saw (`N` = not a digit);
 - `unc` lists the indices of uncertain digits (class N, or confidence below `thr`).
@@ -142,15 +149,25 @@ browser and loads nothing from outside the device.
    the assembled reading, and per digit the 20x32 crop the model saw, the value and the confidence
    (green: >= threshold; orange with `?`: below it; red `N` with a cross: not a digit). Test reads do
    not touch `FerrarisLast`, the last-good values or MQTT.
-4. **Settings**: the auto-read interval; under *Advanced* the confidence threshold, row names, frame
-   size, frames to average, BGR, and the [light](#light) mode and settle time (they take effect when saved). Changing the frame size scales the boxes with the picture; a
+4. **Settings**: the auto-read interval and, for the [check of new readings](#accepted-reading-plausibility-check),
+   the unit of the last drum and per register the maximum power and the direction; under *Advanced* the
+   confidence threshold, row names, frame size, frames to average, BGR, the [light](#light) mode and settle
+   time, and the rest of the check (on/off, confirmation counts, automatic correction). They take effect when saved. Changing the frame size scales the boxes with the picture; a
    button next to the message keeps the old pixel positions instead.
 5. **Save** writes `/ferraris.json`. **Revert** re-reads it (and asks first if there are unsaved
    changes). While there are unsaved changes, Save and Revert stay in view at the bottom of the window
    (not while a proposal from the automatic setup waits for its check).
 
+**Accepted reading** shows per register the accepted value in kWh, since when it holds and how it was
+accepted, the last read, and in plain words why the latest read was held back or rejected. **Accept
+current reading** opens a field with the last read filled in: compare it with the meter, correct it, and
+confirm it in the page. **Reset** asks in the page before it forgets the value. Neither uses a browser
+dialog. The area is filled when the page loads, after a test read and after each action; **Refresh**
+reads it again.
+
 Routes: `GET /ferraris`, `GET /fer_cfg[?reload=1]`, `GET /fer_snap?mode=N`, `POST /fer_test j=<json>`,
-`GET /fer_st`, `GET /fer_crops.bmp`, `POST /fer_save j=<json>`. With light mode `read`, `/fer_snap`
+`GET /fer_st`, `GET /fer_crops.bmp`, `POST /fer_save j=<json>`, `POST /fer_acc j={"row":0,"value":"059506"}`,
+`POST /fer_reset j={"row":0}` (`-1` = all rows). With light mode `read`, `/fer_snap`
 first answers `202 {"wait":ms}` (light on, exposure settling); the page asks again after that time.
 
 ## Light
@@ -192,6 +209,125 @@ light (`Power`, `light.set`, `Dimmer`, `Color`) changes the saved settings, so t
 Run `SetOption0 0` once: the power state is then not saved, nothing is written per reading, and with
 `PowerOnState 3` the light also starts off after a power cut. The app sends a power command only when
 the state really changes, and logs a hint at start while `SetOption0` is on.
+
+## Accepted reading (plausibility check)
+
+The digit reader is sometimes wrong: glare, a drum between two digits, a carry over several drums. The
+app therefore keeps an **accepted reading** per register (row) and moves it only when the new reads are
+plausible. Anything that passes values on (MQTT consumers, a later LoRaWAN uplink) should use the
+accepted values, not `rows`. The check is on by default (`plaus`); off, the app behaves as before.
+
+### How a read is judged
+
+Only the raw digits count. The `rows` output, which fills an uncertain digit with its last good value,
+is never used for it: during a carry that substitution can produce a value that never existed (e.g.
+`069999` between `059999` and `060000`). For each register, every automatic or `FerrarisRead` read
+(not test reads) gives one of:
+
+| result | when |
+|---|---|
+| **held** | the read failed; the device clock is not set; a digit other than the last one is uncertain (or any digit while there is no accepted value yet); the last drum is uncertain and the digits before it equal those of the accepted value ("last drum turning"); one step below the accepted value (the last drum moving back and forth) |
+| **rejected** | lower than the accepted value (direction "up"); or further from it than the maximum power allows (below) |
+| **pending** | a candidate: it waits for confirmation |
+| **ok** | the read equals the accepted value (confirmed at once), or a value was accepted with this read |
+
+- **Last drum uncertain, digits before it advanced**: the read counts as the lower bound `prefix x 10`
+  (e.g. accepted `059509`, read `05951?` -> candidate `059510`).
+- **Maximum change**: `|new - accepted| <= ceil(rate x hours) + 1` counts, with
+  `rate = max_kw x 1000 / unit_wh` counts per hour and the time since the accepted value was last
+  confirmed. Default 30 kW and 0.1 kWh per step: 300 counts per hour, 6 per minute.
+- **Confirmation**: a value is accepted after `confirm` (3) candidate reads in a row that agree with
+  each other (each not lower than the one before and within the rate bound of it). The **oldest** of
+  them is accepted, so every accepted value is backed by the reads after it; on a running meter the
+  accepted value lags 2 reads behind. A read equal to the accepted value confirms it at once.
+- `confirm_new` (5) reads are needed for the first value (no stored state), after the digit boxes were
+  changed, and when the accepted value was not confirmed for more than 24 h.
+- Reads that hold or are rejected do not break a run of candidates.
+
+### Recovery from a wrong accepted value
+
+- **By hand**: *Accept current reading* in the page, `FerrarisAccept<n> <digits>`, or `POST /fer_acc`.
+  Read the meter and enter what it shows; the value replaces the accepted one at once.
+- **Automatically** (`rebase`, on by default): if for at least `rebase_h` (12) hours **and** at least
+  `rebase_n` (30) reads the full, confident reads are rejected but agree with each other, the latest of
+  them becomes the accepted value, flagged `corrected`. This undoes a wrong first value or a wrong manual
+  entry, too high or too low. A plausible read in between starts the count again. The count is kept in
+  RAM only (a restart starts it again).
+- **Reset**: `FerrarisReset<n>` or the page: the register starts again like a first value (5 reads).
+
+### Settings (`ferraris.json`)
+
+| key | default | meaning |
+|---|---|---|
+| `plaus` | `true` | the check on or off |
+| `unit_wh` | `100` | Wh per step of the last drum (1000 = 1 kWh, 100 = 0.1 kWh, 10, 1, or any value 0.001-100000) |
+| `max_kw` | `[30, ...]` | maximum power per register in kW (0.01-10000) |
+| `dir` | `["up", ...]` | per register: `up` (only counts up) or `both` (may also decrease) |
+| `confirm` | `3` | reads to confirm a new value (1-50) |
+| `confirm_new` | `5` | reads for the first value, after a box change, after more than 24 h (1-50, not below `confirm`) |
+| `rebase` | `true` | automatic correction on/off |
+| `rebase_h`, `rebase_n` | `12`, `30` | automatic correction after this many hours and reads (1-8760 h, 2-10000 reads) |
+
+A missing key takes its default, and a short list is filled up with the default, so older configs keep
+working. The page, `/fer_save` and `FerrarisSet` refuse invalid values with a message. Changing the
+number of rows or of digits in a row resets the accepted values; moving the boxes makes the next
+acceptance need `confirm_new` reads.
+
+### Stored state and flash writes
+
+The accepted value and its times are kept in `/ferraris_state.json` (about 200 bytes, not in
+`ferraris.json`). It is written when an accepted value changes, but at most once per 15 minutes (a
+pending change is written by a timer); at once for the first value, a manual entry, an automatic
+correction, a reset and a box change; and before a restart (`Restart 1`, Tasmota's restart path). An
+unchanged value that keeps being confirmed is written again only when the stored confirmation time is
+6 h old. Nothing is written per read. After a power cut the last 15 minutes of changes can be lost; the
+next reads catch up. The file is created with the first accepted value and removed when no value is left.
+
+### Output
+
+`accepted` in the MQTT result and in `FerrarisLast`, `FerrarisState`, `acc` in `/fer_st`, one entry per row:
+
+```json
+{"name":"I","value":59506,"kwh":"5950.6","time":1765990000,"since":1765989000,"age":40,"how":"normal",
+ "state":"pending","k":1,"n":3,"reason":null,"raw":"059507","cand":59507,"corrected":false,
+ "rejects":2,"contrary":0}
+```
+
+`value` is the accepted count (the digits as a number), `kwh` = `value x unit_wh / 1000` as text with the
+decimals of the unit (text, because the device's single-precision floats would print `2003.599976`); `time` is when it
+was last confirmed and `since` when it got this value (UTC seconds), `age` = now - `time`; `how` =
+`bootstrap`, `normal`, `floor`, `manual` or `rebase`; `state` = `ok`, `pending` (`k` of `n`), `held`,
+`rejected` or `none` (no read yet), `reason` = `read_error`, `no_time`, `uncertain`, `last_drum_moving`,
+`jitter`, `decrease`, `rate` (or `first`, `manual`, `rebase`); `raw` = the last read (`?` = uncertain digit),
+`cand` = the value it was judged as; `rejects` = rejected reads since start, `contrary` = the current run
+toward an automatic correction; `fresh: true` while a box change waits for `confirm_new` reads.
+
+For other Berry code (for example a LoRaWAN uplink, which must only ever send accepted values):
+
+```berry
+ferraris.accepted()     # [{"name":"I","value":59506,"kwh":"5950.6","time":..,"since":..,"corrected":false}, ...]
+                        # value nil = nothing accepted yet; nil = check off
+ferraris.plaus.add_listener(def (row, reg) print(row, reg["a"], reg["t"]) end)   # on every change of an accepted value
+ferraris.plaus.seq      # increments on every change (poll this instead of a listener)
+```
+
+### Host tests
+
+`ferraris_plaus.be` makes no Tasmota calls (time and settings are passed in), so it is tested on a
+computer with a native Berry interpreter built from Tasmota's `lib/libesp32/berry`:
+
+```sh
+make -C <Tasmota>/lib/libesp32/berry          # needs berry_mapping, berry_int64, berry_custom, re1.5 next to it
+BERRY=<Tasmota>/lib/libesp32/berry/berry apps/ferraris/test/run_berry_test.sh
+```
+
+`test/berry/test_plaus.be` covers the decision rules (17 worked sequences, settings, persistence
+throttling, manual accept, reset), `test/berry/test_glue.be` the app around it (`ferraris.be`,
+`ferraris_ui.be`) with mocks of `tasmota`, `webserver`, `cam`, `TFL`, `light` and `path`.
+
+Test hook (off by default, for testing on a device only): after `Br ferraris.test_hook=true`,
+`FerrarisInject {"raw":["059506","02003?"]}` feeds a made-up read into the check as if it came from the
+camera (not published, the last reading is not changed). It is off again after a restart.
 
 ## Auto-configuration with an LLM
 
@@ -329,6 +465,7 @@ request, a truncated or malformed answer.
 | `light` | `read` (default), `on` or `none`, see [Light](#light) |
 | `light_ms` | wait after the light goes on before the picture, ms (0-10000, default 2500) |
 | `model` | optional model file name |
+| `plaus`, `unit_wh`, `max_kw`, `dir`, `confirm`, `confirm_new`, `rebase`, `rebase_h`, `rebase_n` | the [plausibility check](#settings-ferrarisjson) |
 
 Any key that is missing takes its built-in default.
 
