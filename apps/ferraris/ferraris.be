@@ -263,6 +263,13 @@ class Ferraris
     if size(self.holds) == 0 && self.lit_t != nil self.light_off() end
   end
 
+  # release tag after ms (timer per tag; a later call replaces it)
+  def light_release_in(tag, ms)
+    var id = "ferraris_rel_" + tag
+    tasmota.remove_timer(id)
+    tasmota.set_timer(ms, / -> self.light_release(tag), id)
+  end
+
   def light_off()
     tasmota.remove_timer("ferraris_light")
     self.holds = {}

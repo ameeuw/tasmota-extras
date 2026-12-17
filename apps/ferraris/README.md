@@ -168,7 +168,9 @@ auto-configuration, test reads and automatic reads are lit the same way:
 2. wait `light_ms` (default 2500 ms) in a timer, so the camera's auto exposure and white balance settle;
 3. throw away the frame buffered from before (the camera keeps one frame), take the picture;
 4. light off when no other picture needs it any more (a snapshot from the page during an automatic
-   read does not switch it off under the read). Classification runs with the light off.
+   read does not switch it off under the read). Classification runs with the light off. Page
+   pictures keep it on 1 s longer, so a second picture asked for at the same time is taken in the
+   same lit period; a page that does not come back for its picture releases it 5 s after the wait.
 
 The light also goes off on every error, and in any case 20 s after the settle time.
 

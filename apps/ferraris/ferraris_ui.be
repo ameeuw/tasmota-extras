@@ -99,7 +99,10 @@ class FerrarisUI
       mode = int(webserver.arg("mode"))
       if self.f.MODES.find(mode) == nil mode = nil end
     end
+    # The page may ask for two pictures at once (page load + LLM): all snapshots share the "snap" hold,
+    # released 1 s after the last picture, or 5 s after the expected retry if the client never came back
     var w = self.f.light_hold("snap")
+    self.f.light_release_in("snap", w + 5000)
     if w > 0
       self.send_json(json.dump({"wait": w}), 202)
       return nil
@@ -110,7 +113,7 @@ class FerrarisUI
     except .. as e, m
       log("FER: snap error " + str(e) + " " + str(m), 1)
     end
-    self.f.light_release("snap")
+    self.f.light_release_in("snap", 1000)
     if jpg == nil || size(jpg) < 500
       webserver.content_open(503, "text/plain")
       webserver.content_send("camera error")
