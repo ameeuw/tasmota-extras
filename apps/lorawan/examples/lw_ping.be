@@ -8,7 +8,7 @@
 import global
 import introspect
 
-class lw_ping
+class lw_ping_cls
   static FPORT = 99
   var every, n, app, cb, dcb
 
@@ -53,4 +53,4 @@ class lw_ping
 end
 
 if global.contains("lw_ping") && global.lw_ping != nil global.lw_ping.stop() end
-global.lw_ping = lw_ping(global.contains("lw_ping_min") ? global.lw_ping_min : 15)
+global.lw_ping = lw_ping_cls(global.contains("lw_ping_min") ? global.lw_ping_min : 15)
