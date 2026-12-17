@@ -69,7 +69,10 @@ Notes on this build:
    `*.tapp` in `/.extensions/` and `/` at boot, before `/autoexec.be`.
 3. Make sure no `/autoexec.be` still loads an older copy of `ferraris.be` (a second copy is detected
    and skipped, but an old loose version without that check would register everything twice).
-4. `Restart 1`. The main menu now has a **Ferraris meter** button.
+4. If the board has a light for the meter and the [light](#light) mode stays at `read` (default): run
+   `SetOption0 0` once (do not save the power state). Otherwise every switch of the light writes
+   Tasmota's settings to flash, see [Flash wear](#light).
+5. `Restart 1`. The main menu now has a **Ferraris meter** button.
 
 The app also runs as loose files: copy `autoexec.be`, `ferraris.be`, `ferraris_ui.be`,
 `ferraris_ui.html` (and optionally `ferraris_default.json`) to the root.
@@ -99,9 +102,9 @@ To start over with the bundled defaults, delete `/ferraris.json` and restart.
 |---|---|
 | `FerrarisRead` | asynchronous read: capture, crop all ROIs, classify. The result is logged, published as `{"Ferraris":{...}}` on `stat/<topic>/FERRARIS`, and kept for `FerrarisLast` |
 | `FerrarisLast` | last result: `{"Ferraris":{"rows":["036249","20980N"],"raw":[...],"digits":[...],"conf":[%...],"unc":[...],"ms":...,"time":...}}` |
-| `FerrarisSnap` | writes `/ferraris_snap.jpg` (sensor JPEG) and `/ferraris_crops.rgb` (raw RGB888 mosaic of the exact model inputs, (n*20)x32) |
+| `FerrarisSnap` | writes `/ferraris_snap.jpg` (sensor JPEG) and `/ferraris_crops.rgb` (raw RGB888 mosaic of the exact model inputs, (n*20)x32). With light mode `read` it answers `{"FerrarisSnap":{"wait":ms}}`, takes the pictures once the light has settled and logs the result |
 | `FerrarisRois [json]` | show or replace the ROI list `[[x,y,w,h],...]` (saved) |
-| `FerrarisSet {"k":v,...}` | change `mode`, `frames`, `bgr`, `rows`, `names`, `thr`, `auto`, `model` (saved) |
+| `FerrarisSet {"k":v,...}` | change `mode`, `frames`, `bgr`, `rows`, `names`, `thr`, `auto`, `model`, `light`, `light_ms` (saved) |
 | `FerrarisAuto <s>` | read every s seconds, 0 = off (runtime only; the persistent interval is `auto`) |
 
 In the result:
@@ -112,7 +115,8 @@ In the result:
 If no good value is known yet, an uncertain digit shows as `?`, or as `N` for not-a-digit. Last-good
 values are kept in RAM only. They reset on reboot and when the ROIs change.
 
-A read takes about 1 s per digit (12 digits: about 13 s).
+A read takes about 1 s per digit (12 digits: about 13 s), plus the light settle time (`light_ms`,
+2.5 s) with light mode `read`.
 
 To check the ROIs offline: `FerrarisSnap`, download the two files via `/ufsd?download=/...`, then
 `python tools/rgb2png.py ferraris_crops.rgb <n*20> 32 crops.png 4` and
@@ -139,14 +143,55 @@ browser and loads nothing from outside the device.
    (green: >= threshold; orange with `?`: below it; red `N` with a cross: not a digit). Test reads do
    not touch `FerrarisLast`, the last-good values or MQTT.
 4. **Settings**: the auto-read interval; under *Advanced* the confidence threshold, row names, frame
-   size, frames to average and BGR. Changing the frame size scales the boxes with the picture; a
+   size, frames to average, BGR, and the [light](#light) mode and settle time (they take effect when saved). Changing the frame size scales the boxes with the picture; a
    button next to the message keeps the old pixel positions instead.
 5. **Save** writes `/ferraris.json`. **Revert** re-reads it (and asks first if there are unsaved
    changes). While there are unsaved changes, Save and Revert stay in view at the bottom of the window
    (not while a proposal from the automatic setup waits for its check).
 
 Routes: `GET /ferraris`, `GET /fer_cfg[?reload=1]`, `GET /fer_snap?mode=N`, `POST /fer_test j=<json>`,
-`GET /fer_st`, `GET /fer_crops.bmp`, `POST /fer_save j=<json>`.
+`GET /fer_st`, `GET /fer_crops.bmp`, `POST /fer_save j=<json>`. With light mode `read`, `/fer_snap`
+first answers `202 {"wait":ms}` (light on, exposure settling); the page asks again after that time.
+
+## Light
+
+The app switches the Tasmota light (on the test board: the WS2812 strip, `Power1`) with
+`light.set({"power":...})`. Setting `light` (page: *Advanced*, *Light*):
+
+| value | behaviour |
+|---|---|
+| `read` (default) | off when idle; on only for a picture. At start the app switches it off |
+| `on` | always on (switched on at start), as before this setting existed |
+| `none` | the app does not touch the light (for boards without a controllable light) |
+
+Every picture goes through the same steps, so the page's picture, the snapshot for the LLM
+auto-configuration, test reads and automatic reads are lit the same way:
+
+1. light on (if it is not on already for another picture);
+2. wait `light_ms` (default 2500 ms) in a timer, so the camera's auto exposure and white balance settle;
+3. throw away the frame buffered from before (the camera keeps one frame), take the picture;
+4. light off when no other picture needs it any more (a snapshot from the page during an automatic
+   read does not switch it off under the read). Classification runs with the light off. Page
+   pictures keep it on 1 s longer, so a second picture asked for at the same time is taken in the
+   same lit period; a page that does not come back for its picture releases it 5 s after the wait.
+
+The light also goes off on every error, and in any case 20 s after the settle time.
+
+Settle time measured on the test board (640x480, the strip at `Dimmer 53`, light off for 8 s before):
+crop brightness reached the level of a permanently lit picture only after about 2 s
+(captured at 0 ms: all white, every digit `N`; 300 ms: two digits `N`; 700 ms: one digit at 88 %;
+1200 ms: still 16 % brighter; 2000 and 3000 ms: same as permanently lit). Other cameras or lights may
+need a different value.
+
+**Flash wear (setup step):** with `SetOption0 1` (Tasmota default: save the power state) Tasmota copies
+the power state into its settings at the next save tick (every `SaveData` seconds, default 1 s) and
+writes the settings to flash whenever they changed. The light is on for about 2.5 s per picture, so
+every reading costs 2 settings writes (measured: `SaveCount` in `Status 1` +2 per test read, +0 while
+idle); with a read every minute that is about 2,900 writes a day. Every Tasmota path that switches the
+light (`Power`, `light.set`, `Dimmer`, `Color`) changes the saved settings, so the app cannot avoid it.
+Run `SetOption0 0` once: the power state is then not saved, nothing is written per reading, and with
+`PowerOnState 3` the light also starts off after a power cut. The app sends a power command only when
+the state really changes, and logs a hint at start while `SetOption0` is on.
 
 ## Auto-configuration with an LLM
 
@@ -281,6 +326,8 @@ request, a truncated or malformed answer.
 | `frames` | frames to average per read (1-5) |
 | `bgr` | swap the channel order fed to the model (the `img` decoder delivers R,G,B) |
 | `auto` | periodic read interval in s, first read 60 s after boot (0 = off) |
+| `light` | `read` (default), `on` or `none`, see [Light](#light) |
+| `light_ms` | wait after the light goes on before the picture, ms (0-10000, default 2500) |
 | `model` | optional model file name |
 
 Any key that is missing takes its built-in default.

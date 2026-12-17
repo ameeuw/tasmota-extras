@@ -26,6 +26,10 @@
 #           row keeps the last good value of that digit position (kept in RAM, reset on ROI change)
 #   model = model file name (optional; default above)
 #   auto  = periodic read interval in s, started 60 s after boot (0 = off; set from the web UI)
+#   light = illumination (the Tasmota light, e.g. the WS2812 strip): "read" (default) = on only
+#           while a picture is taken, "on" = always on, "none" = not touched by the app
+#   light_ms = "read" only: wait this long after switching the light on before the picture
+#           (camera auto exposure must settle; default 2500)
 #
 # Commands:
 #   FerrarisRead            capture + classify all ROIs (async; result in log, published
@@ -57,6 +61,9 @@ class Ferraris
   static MODES = [6, 8, 10, 11]
   static TFL_BOOT_MS = 8000    # load the model this long after boot (before any camera use, no inference)
   static TFL_SETTLE_MS = 2000  # min. time between TFL.load and the first TFL.input
+  static LIGHT_MODES = ["read", "on", "none"]
+  static LIGHT_MS = 2500       # default settle time after light on (measured: 1.2 s too short, 2 s enough)
+  static LIGHT_GUARD_MS = 20000  # light forced off this long after the settle time if nobody released it
   var wd                  # "/ferraris.tapp#" when loaded from the archive, "" for loose files
   var cfg, cfg_src        # cfg_src: file the config was read from (nil = built-in defaults)
   var cam_mode            # mode the camera was last set up with (nil = not yet)
@@ -67,6 +74,7 @@ class Ferraris
   var last, auto_s, good
   var test, test_crops, test_seq, err
   var tfl_begun, tfl_t, tfl_stack   # TFL.begin done (never again in this VM), load time, task stack high-water
+  var holds, lit_t        # light users (tag -> true); millis when the app switched the light on (nil = not on)
 
   def init(wd)
     self.wd = (wd != nil) ? wd : ""
@@ -77,6 +85,8 @@ class Ferraris
     self.busy = false
     self.auto_s = 0
     self.test_seq = 0
+    self.holds = {}
+    self.light_apply()
     tasmota.add_cmd("FerrarisRead", def (cmd, idx, payload) self.cmd_read() end)
     tasmota.add_cmd("FerrarisLast", def (cmd, idx, payload)
       if self.last == nil tasmota.resp_cmnd_error() else tasmota.resp_cmnd(json.dump({"Ferraris": self.last})) end
@@ -100,7 +110,7 @@ class Ferraris
   ###################################################################### config
   def default_cfg()
     return {"mode": 10, "frames": 1, "bgr": false, "rows": [6, 6], "names": ["I", "II"],
-            "thr": 0.6, "auto": 0, "rois": []}
+            "thr": 0.6, "auto": 0, "rois": [], "light": "read", "light_ms": self.LIGHT_MS}
   end
 
   # read a JSON config file, nil if missing or invalid
@@ -188,6 +198,89 @@ class Ferraris
     return o
   end
 
+  ###################################################################### light
+  # Light mode "read": every picture holds the light (light_hold) and releases it after the
+  # capture (light_release); it goes off when the last user releases it. Several users may hold it
+  # at once (a page snapshot during an automatic read), so one never switches it off under another.
+  def light_mode()
+    var m = self.cfg.find("light", "read")
+    return self.LIGHT_MODES.find(m) != nil ? m : "read"
+  end
+
+  def light_ms()
+    var w = int(self.cfg.find("light_ms", self.LIGHT_MS))
+    return w < 0 ? 0 : (w > 10000 ? 10000 : w)
+  end
+
+  # switch the Tasmota light (not a relay); false if there is none. Sends nothing if the light is
+  # already in that state (each real change of the power state is a settings save with SetOption0 1)
+  def light_power(on)
+    import light
+    try
+      var l = light.get()
+      if l == nil return false end
+      if l.find("power") == on return true end
+      light.set({"power": on})
+      return true
+    except .. as e, m
+      log("FER: light " + str(m), 1)
+    end
+    return false
+  end
+
+  # at boot and after the mode was changed: "read" -> off, "on" -> on, "none" -> untouched
+  def light_apply()
+    tasmota.remove_timer("ferraris_light")
+    var was = self.lit_t != nil       # switched on by the app for a picture
+    self.holds = {}
+    self.lit_t = nil
+    var m = self.light_mode()
+    if m == "on" self.light_power(true)
+    elif m == "none"
+      if was self.light_power(false) end
+    else
+      self.light_power(false)
+      if tasmota.get_option(0) log("FER: SetOption0 is on: every light switch writes the settings to flash (see README)", 2) end
+    end
+  end
+
+  # take the light for a picture; returns ms still to wait (0 = capture now)
+  def light_hold(tag)
+    if self.light_mode() != "read" return 0 end
+    self.holds[tag] = true
+    if self.lit_t == nil
+      self.light_power(true)
+      self.lit_t = tasmota.millis()
+      # safety net: off again even if a user never releases it (page closed during a snapshot)
+      tasmota.set_timer(self.light_ms() + self.LIGHT_GUARD_MS, def ()
+        if self.lit_t != nil log("FER: light not released (" + str(self.holds.keys()) + "), off", 2) end
+        self.light_off()
+      end, "ferraris_light")
+    end
+    var w = self.light_ms() - (tasmota.millis() - self.lit_t)
+    return w > 0 ? w : 0
+  end
+
+  def light_release(tag)
+    if self.holds.contains(tag) self.holds.remove(tag) end
+    if size(self.holds) == 0 && self.lit_t != nil self.light_off() end
+  end
+
+  # release tag after ms (timer per tag; a later call replaces it)
+  def light_release_in(tag, ms)
+    var id = "ferraris_rel_" + tag
+    tasmota.remove_timer(id)
+    tasmota.set_timer(ms, / -> self.light_release(tag), id)
+  end
+
+  def light_off()
+    tasmota.remove_timer("ferraris_light")
+    self.holds = {}
+    if self.lit_t == nil return end
+    self.lit_t = nil
+    if self.light_mode() == "read" self.light_power(false) end
+  end
+
   ###################################################################### camera
   def cam_ready(mode)
     if mode == nil mode = int(self.cfg["mode"]) end
@@ -247,6 +340,8 @@ class Ferraris
     var acc = []
     var descs = []
     for r : rois descs.push(self.descriptor(r)) end
+    # fb_count is 1: the buffered frame may be from before the light went on
+    if self.lit_t != nil cam.get_image() end
     for f : 1 .. nf
       cam.get_image(self.frame, img.RGB888)
       var inf = self.frame.info()
@@ -391,6 +486,7 @@ class Ferraris
   end
 
   def abort(why)
+    self.light_release("read")
     log("FER: " + why, 1)
     self.err = why
     self.busy = false
@@ -467,6 +563,7 @@ class Ferraris
   # rois, rows, mode, frames, bgr, thr; opt["test"] = true keeps the result separate
   # (self.test, crops in self.test_crops) and does not touch last / last-good / MQTT.
   # opt["defer"] = true captures in a timer so an HTTP handler can return at once.
+  # Light mode "read": the light goes on here and the capture waits for light_ms in a timer.
   def read(opt)
     if self.busy log("FER: busy", 2) self.err = "busy" return false end
     var j = {"rois": self.cfg["rois"], "rows": self.cfg["rows"], "mode": int(self.cfg["mode"]),
@@ -481,8 +578,9 @@ class Ferraris
     self.t0 = tasmota.millis()
     self.idx = 0
     self.crops = nil
-    if j.find("defer")
-      tasmota.set_timer(20, /-> self.start_job(), "ferraris")
+    var w = self.light_hold("read")
+    if w > 0 || j.find("defer")
+      tasmota.set_timer(w > 20 ? w : 20, /-> self.start_job(), "ferraris")
       return true
     end
     return self.start_job()
@@ -490,6 +588,7 @@ class Ferraris
 
   def start_job()
     var j = self.job
+    if j == nil self.light_release("read") return false end
     var crops
     try
       crops = self.capture_crops(j["rois"], j["mode"], j["frames"])
@@ -497,6 +596,7 @@ class Ferraris
       self.err = "capture error " + str(e) + " " + str(m)
       log("FER: " + self.err, 1)
     end
+    self.light_release("read")      # the picture is taken; classification needs no light
     if crops == nil self.busy = false self.job = nil return false end
     self.crops = crops
     if j["test"] self.test_crops = crops end
@@ -558,8 +658,28 @@ class Ferraris
 
   def cmd_snap()
     if self.busy return tasmota.resp_cmnd_failed() end
+    var w = self.light_hold("cmd")
+    if w > 0
+      # light mode "read": take the pictures once the light has settled; result in the log
+      tasmota.set_timer(w, def ()
+        var r
+        try r = self.snap_files() except .. as e, m log("FER: snap error " + str(m), 1) end
+        self.light_release("cmd")
+        log("FER: " + json.dump({"FerrarisSnap": r != nil ? r : "failed"}), 2)
+      end, "ferraris")
+      return tasmota.resp_cmnd(json.dump({"FerrarisSnap": {"wait": w}}))
+    end
+    var r
+    try r = self.snap_files() except .. as e, m log("FER: snap error " + str(m), 1) end
+    self.light_release("cmd")
+    if r == nil return tasmota.resp_cmnd_failed() end
+    tasmota.resp_cmnd(json.dump({"FerrarisSnap": r}))
+  end
+
+  # FerrarisSnap: write the JPEG and the crop mosaic to the FS root; nil on camera error
+  def snap_files()
     var jpg = self.snap_jpeg()
-    if jpg == nil return tasmota.resp_cmnd_failed() end
+    if jpg == nil return nil end
     var f = open("/ferraris_snap.jpg", "wb")
     f.write(jpg)
     f.close()
@@ -571,7 +691,7 @@ class Ferraris
       f.write(m)
       f.close()
     end
-    tasmota.resp_cmnd(json.dump({"FerrarisSnap": {"jpg": size(jpg), "crops": n, "w": n * self.IN_W, "h": self.IN_H, "mode": self.cam_mode}}))
+    return {"jpg": size(jpg), "crops": n, "w": n * self.IN_W, "h": self.IN_H, "mode": self.cam_mode}
   end
 
   def cmd_rois(payload)
@@ -589,10 +709,12 @@ class Ferraris
     if payload != nil && size(payload) > 0
       var p = json.load(payload)
       if !isinstance(p, map) return tasmota.resp_cmnd_error() end
+      var lm = self.light_mode()
       for k : p.keys()
         if k != "rois" self.cfg[k] = p[k] end
       end
       self.save_cfg()
+      if self.light_mode() != lm self.light_apply() end
     end
     var c = {}
     for k : self.cfg.keys() if k != "rois" c[k] = self.cfg[k] end end
