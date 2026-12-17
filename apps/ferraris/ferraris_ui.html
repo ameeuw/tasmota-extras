@@ -162,7 +162,7 @@ it is never sent to this device.</div>
 <div class=fsm>Reads the digits once with the boxes and settings on this page. Nothing is saved.</div>
 <div class=bar><button class=p id=fbTest>Test read</button></div>
 <div id=fm3></div>
-<div id=fres class=fsm>Press <i>Test read</i> to recognise the digits with the current boxes (takes about 13 s).</div>
+<div id=fres class=fsm>Press <i>Test read</i> to recognise the digits with the current boxes (takes about 15 s).</div>
 </div>
 <div class=fc>
 <h3 class=fh><i>4</i>Settings</h3>
@@ -176,6 +176,8 @@ it is never sent to this device.</div>
 <label class=ff>Frame size<select id=fmode><option value=6>320 x 240 (6)</option><option value=8>400 x 296 (8)</option><option value=10>640 x 480 (10)</option><option value=11>800 x 600 (11)</option></select><small>Size of the camera picture.</small></label>
 <label class=ff>Frames<input type=number id=fframes min=1 max=5 step=1><small>Average the digits over this many pictures (1 to 5).</small></label>
 <label class="fk fw"><input type=checkbox id=fbgr><span>BGR input<small>Feeds the reader blue-green-red instead of red-green-blue.</small></span></label>
+<label class=ff>Light<select id=flight><option value=read>Only while reading</option><option value=on>Always on</option><option value=none>Do not control</option></select><small>The Tasmota light (LED strip). Only while reading: on for each picture (readings, test reads, Take picture), off otherwise. Takes effect when saved.</small></label>
+<label class=ff>Light settle time<span class=fu><input type=number id=flms min=0 max=10000 step=100>ms</span><small>Wait after the light goes on, so the camera's exposure settles before the picture.</small></label>
 </div>
 <div id=fsc class=fnt hidden>The boxes were scaled to the new frame size. <button class=q id=fbSc>Keep the old pixel positions</button></div>
 </details>
@@ -263,7 +265,8 @@ function body(){
  var o=order();
  return {rois:o.map(function(i){var b=B[i];return [b.x,b.y,b.w,b.h]}),rows:counts(),names:N.slice(),
   mode:+$('fmode').value,frames:+$('fframes').value||1,bgr:$('fbgr').checked,
-  thr:+$('fthr').value,auto:Math.max(0,Math.round(+$('fauto').value||0))};
+  thr:+$('fthr').value,auto:Math.max(0,Math.round(+$('fauto').value||0)),
+  light:$('flight').value,light_ms:Math.max(0,Math.min(10000,Math.round(+$('flms').value||0)))};
 }
 function fromCfg(c){
  C=c;N=(c.names&&c.names.length?c.names:['I','II']).map(String);
@@ -274,6 +277,7 @@ function fromCfg(c){
  renorm();
  $('fthr').value=c.thr!=null?c.thr:0.6;thr=+$('fthr').value;
  $('fauto').value=c.auto||0;$('fmode').value=c.mode;$('fframes').value=c.frames||1;$('fbgr').checked=!!c.bgr;
+ $('flight').value=c.light||'read';$('flms').value=c.light_ms!=null?c.light_ms:2500;lightUi();
  $('fnames').value=N.join(',');
  var d=M[c.mode]||[640,480];FW=d[0];FH=d[1];
  S=B.length?0:-1;setDirty(false);scOff();llmEnd();render();
@@ -310,12 +314,26 @@ function clamp(b){
 }
 function changed(){setDirty(true);scOff();B.forEach(function(b){delete b.pd});}
 // ---------------------------------------------------------------- picture
+// A picture lit like a reading: with light mode "only while reading" the device switches the light on
+// and answers 202 {wait:ms} until the camera has settled; then it sends the JPEG and the light goes off.
+function snapGet(m,n){
+ n=n||0;
+ return fetch('/fer_snap?mode='+m+'&t='+Date.now()).then(function(r){
+  if(r.status==202&&n<4)return r.json().then(function(j){return new Promise(function(ok){setTimeout(ok,Math.min(Math.max(+j.wait||500,100),10000)+100)})}).then(function(){return snapGet(m,n+1)});
+  if(!r.ok||r.status!=200)throw new Error('camera error (HTTP '+r.status+')');
+  return r.blob();
+ });
+}
 function snap(){
  var m=$('fmode').value,i=$('fimg');llmDrop();$('fbSnap').disabled=true;msg('taking picture...',0,'fm1');
- i.onload=function(){$('fph').style.display='none';$('fbSnap').disabled=false;msg('picture '+i.naturalWidth+'x'+i.naturalHeight+' at '+new Date().toLocaleTimeString(),0,'fm1');render()};
- i.onerror=function(){$('fbSnap').disabled=false;msg('camera error',1,'fm1')};
- i.src='/fer_snap?mode='+m+'&t='+Date.now();
+ snapGet(m).then(function(bl){
+  if(lurl)URL.revokeObjectURL(lurl);lurl=URL.createObjectURL(bl);
+  i.onload=function(){$('fph').style.display='none';$('fbSnap').disabled=false;msg('picture '+i.naturalWidth+'x'+i.naturalHeight+' at '+new Date().toLocaleTimeString(),0,'fm1');render()};
+  i.onerror=function(){$('fbSnap').disabled=false;msg('camera error',1,'fm1')};
+  i.src=lurl;
+ }).catch(function(e){$('fbSnap').disabled=false;msg(/^camera error/.test(e.message)?'camera error':'camera error: '+e.message,1,'fm1')});
 }
+function lightUi(){$('flms').disabled=$('flight').value!='read'}
 // ---------------------------------------------------------------- editing
 $('fpic').addEventListener('pointerdown',function(e){
  var t=e.target.closest('.fbx');if(!t)return;
@@ -380,7 +398,7 @@ $('fnames').onchange=function(){
  var a=this.value.split(',').map(function(s){return s.trim()}).filter(function(s){return s});
  if(!a.length)a=['I'];N=a;B.forEach(function(b){if(b.r>=N.length)b.r=N.length-1});renorm();changed();render();
 };
-['fthr','fauto','fframes','fbgr'].forEach(function(i){$(i).addEventListener('change',function(){if(i=='fthr')thr=+this.value;setDirty(true)})});
+['fthr','fauto','fframes','fbgr','flight','flms'].forEach(function(i){$(i).addEventListener('change',function(){if(i=='fthr')thr=+this.value;if(i=='flight')lightUi();setDirty(true)})});
 window.addEventListener('resize',render);
 // ---------------------------------------------------------------- test read
 function showLast(l){
@@ -649,7 +667,7 @@ $('flGo').onclick=function(){
  lstore(lkeyName(),$('flRem').checked?key:null);
  llmDrop();LV=null;$('flVer').textContent='';lbusy=true;llmBtn();$('fbSnap').disabled=true;lmsg('taking picture...');
  var t0=Date.now(),tick=null;
- fetch('/fer_snap?mode='+m+'&t='+t0).then(function(r){if(!r.ok)throw new Error('camera error (HTTP '+r.status+')');return r.blob()})
+ snapGet(m)
  .then(function(bl){
   return Promise.all([
    new Promise(function(ok,no){var f=new FileReader();f.onload=function(){ok(String(f.result).split(',')[1])};f.onerror=function(){no(new Error('could not read the picture'))};f.readAsDataURL(bl)}),
