@@ -75,8 +75,8 @@ html{scroll-padding-bottom:90px}
 .fnc{background:var(--fn);color:var(--fm);border-style:dotted}
 .fch{display:inline-block;padding:0 5px;font:600 12px/20px var(--mo);white-space:nowrap}
 #fmsg{margin:10px 0 0;font-size:13px;color:var(--fm);border-radius:8px}
-#fmsg.err,#fmsg.ok,#flMsg,.fnt{margin:12px 0 0;padding:9px 12px;border-left:4px solid var(--fbi);border-radius:8px;background:var(--fn);font-size:14px;overflow-wrap:anywhere}
-#fmsg:empty,#flMsg:empty{display:none}
+#fmsg.err,#fmsg.ok,#faccm.err,#faccm.ok,#flMsg,.fnt{margin:12px 0 0;padding:9px 12px;border-left:4px solid var(--fbi);border-radius:8px;background:var(--fn);font-size:14px;overflow-wrap:anywhere}
+#fmsg:empty,#flMsg:empty,#faccm:empty{display:none}
 #fer .err{border-color:var(--fe);background:var(--feb);color:var(--fe)}
 #fer .ok{border-color:var(--fok);background:var(--fokb);color:var(--fok)}
 #fer .err::before,#fer .ok::before{content:'!';float:left;width:18px;margin-right:8px;border-radius:9px;background:var(--fe);color:var(--feb);font-weight:700;font-size:13px;line-height:18px;text-align:center}
@@ -215,7 +215,7 @@ it is never sent to this device.</div>
 <div class=fsm>The last reading that passed the check, per register. Only accepted values are passed on.</div>
 <div id=faccl style='margin-top:10px'>-</div>
 <div class=bar><button class=q id=fbAcc>Refresh</button></div>
-<div id=fm6></div>
+<div id=fm6><div id=faccm role=status></div></div>
 </div>
 <div class=fc>
 <h3 class=fh>Last reading</h3>
@@ -472,6 +472,7 @@ function kwh(v){if(v==null)return '-';var d=Math.max(0,Math.min(3,Math.round(3-M
 function ago(s){if(s==null)return '';s=Math.max(0,s);return s<90?Math.round(s)+' s ago':s<5400?Math.round(s/60)+' min ago':s<172800?Math.round(s/3600)+' h ago':Math.round(s/86400)+' days ago'}
 function pad(v,n){v=String(v);while(v.length<n)v='0'+v;return v}
 function when(t){return t?new Date(t*1000).toLocaleString():'-'}
+function amsg(t,e){var m=$('faccm');m.textContent=t||'';m.className=e==2?'ok':e?'err':''}
 function accShow(a){
  if(a!==undefined)ACC=a;a=ACC;var el=$('faccl');
  if(a===null){el.innerHTML='<div class=fsm>The plausibility check is off (Settings, Advanced).</div>';return}
@@ -501,19 +502,19 @@ function accShow(a){
 }
 $('faccl').addEventListener('click',function(e){
  var b=e.target.closest('button');if(!b||!ACC)return;var i=+b.dataset.i,a=b.dataset.a;
- if(a=='acc'){var r=ACC[i];AQ={k:'acc',i:i,v:r.raw||''};accShow();var x=$('faccv');if(x){x.focus();x.select()}msg('',0,'fm6');return}
- if(a=='rst'){AQ={k:'rst',i:i};accShow();msg('',0,'fm6');return}
+ if(a=='acc'){var r=ACC[i];AQ={k:'acc',i:i,v:r.raw||''};accShow();var x=$('faccv');if(x){x.focus();x.select()}amsg('');return}
+ if(a=='rst'){AQ={k:'rst',i:i};accShow();amsg('');return}
  if(b.id=='faccN'||b.id=='frstN'){AQ=null;accShow();return}
  if(b.id=='faccY'){var v=$('faccv').value.trim(),q=AQ;
-  if(!/^[0-9]+$/.test(v)){msg('Enter the digits shown on the meter (no "?").',1,'fm6');return}
-  api('/fer_acc',{row:q.i,value:v}).then(function(r){if(r.err)throw new Error(r.err);AQ=null;accShow(r.acc);msg('Register '+ACC[q.i].name+': '+v+' accepted.',2,'fm6')})
-  .catch(function(e){msg('Accept failed: '+e.message,1,'fm6')});return}
+  if(!/^[0-9]+$/.test(v)){amsg('Enter the digits shown on the meter (no "?").',1);return}
+  api('/fer_acc',{row:q.i,value:v}).then(function(r){if(r.err)throw new Error(r.err);AQ=null;accShow(r.acc);amsg('Register '+ACC[q.i].name+': '+v+' accepted.',2)})
+  .catch(function(e){amsg('Accept failed: '+e.message,1)});return}
  if(b.id=='frstY'){var q2=AQ;
-  api('/fer_reset',{row:q2.i}).then(function(r){if(r.err)throw new Error(r.err);AQ=null;accShow(r.acc);msg('Register '+ACC[q2.i].name+': accepted value reset.',2,'fm6')})
-  .catch(function(e){msg('Reset failed: '+e.message,1,'fm6')})}
+  api('/fer_reset',{row:q2.i}).then(function(r){if(r.err)throw new Error(r.err);AQ=null;accShow(r.acc);amsg('Register '+ACC[q2.i].name+': accepted value reset.',2)})
+  .catch(function(e){amsg('Reset failed: '+e.message,1)})}
 });
 $('fbAcc').onclick=function(){ // the area is filled at page load, after test reads and after each action
- api('/fer_st').then(function(s){AQ=null;accShow(s.acc);if(!busy)showLast(s.last);msg('',0,'fm6')}).catch(function(e){msg('Refresh failed: '+e.message,1,'fm6')});
+ api('/fer_st').then(function(s){AQ=null;accShow(s.acc);if(!busy)showLast(s.last);amsg('')}).catch(function(e){amsg('Refresh failed: '+e.message,1)});
 };
 window.addEventListener('resize',render);
 // ---------------------------------------------------------------- test read
