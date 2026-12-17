@@ -1,0 +1,129 @@
+<style>
+:root{color-scheme:light;--c_bg:#f3f5f8;--c_txt:#1b2430;--c_ttl:#1b2430;--c_btn:#0b63c5;--c_btnhvr:#084e9c;--c_btntxt:#fff;
+--ls:#fff;--lb:#d5dbe3;--lbi:#8591a0;--lm:#566170;--ln:#eceff3;--li:#fff;--lp:#0b63c5;--lpt:#fff;
+--lok:#136a35;--lokb:#e2f4e7;--lw:#855000;--lwb:#fcefd3;--le:#b3261e;--leb:#fde8e6}
+@media(prefers-color-scheme:dark){:root{color-scheme:dark;--c_bg:#13171c;--c_txt:#e7eaee;--c_ttl:#e7eaee;--c_btn:#5aa9ff;--c_btnhvr:#86c0ff;--c_btntxt:#08121f;
+--ls:#1d232b;--lb:#38424e;--lbi:#768392;--lm:#a5afbc;--ln:#2a323c;--li:#12161b;--lp:#5aa9ff;--lpt:#08121f;
+--lok:#74d992;--lokb:#173524;--lw:#f2b866;--lwb:#3a2c12;--le:#ff9288;--leb:#41201d}}
+#lwa{--mo:ui-monospace,Menlo,Consolas,monospace;width:min(640px,calc(100vw - 26px));margin:0 auto;text-align:left;font:15px/1.45 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Helvetica,Arial,sans-serif;color:var(--c_txt)}
+#lwa *{box-sizing:border-box}
+#lwa,:where(#lwa) div{padding:0}
+#lwa [hidden]{display:none}
+.lc{background:var(--ls);border:1px solid var(--lb);border-radius:12px;padding:16px;margin:0 0 14px}
+.lh{display:flex;align-items:center;gap:8px;margin:0 0 6px;font-size:17px;line-height:1.3}
+.lh span{margin-left:auto;font-size:12px;font-weight:400;color:var(--lm);border:1px solid var(--lb);border-radius:10px;padding:0 8px}
+.lsm,#lwa small{font-size:13px;font-weight:400;color:var(--lm)}
+#lwa small{display:block}
+.lbar{display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin:12px 0 0}
+#lwa button{width:auto;min-height:40px;margin:0;padding:8px 14px;font:inherit;font-weight:600;line-height:1.2;border:1px solid var(--lbi);border-radius:8px;background:var(--ls);color:var(--c_txt)}
+#lwa button:hover{background:var(--ln)}
+#lwa button.p{background:var(--lp);border-color:var(--lp);color:var(--lpt)}
+#lwa button.q{background:none;border-color:transparent;color:var(--lp)}
+#lwa button.d{background:none;border-color:var(--le);color:var(--le)}
+#lwa button:disabled{opacity:.5;cursor:default}
+#lwa :focus-visible{outline:3px solid var(--lp);outline-offset:2px}
+#lwa input{width:100%;min-height:40px;margin:0;padding:6px 10px;font:16px var(--mo);border:1px solid var(--lbi);border-radius:8px;background:var(--li);color:var(--c_txt)}
+.lg{display:grid;grid-template-columns:repeat(auto-fit,minmax(170px,1fr));gap:12px;margin:12px 0 0}
+.lf{display:flex;flex-direction:column;gap:4px;font-size:13px;font-weight:600}
+.lfw{grid-column:1/-1}
+.lst{display:grid;grid-template-columns:max-content 1fr;gap:3px 14px;margin:10px 0 0;font-size:14px}
+.lst dt{color:var(--lm)}.lst dd{margin:0;overflow-wrap:anywhere}
+.lmo{font-family:var(--mo)}
+.lt{display:inline-block;padding:0 7px;border:1px solid;border-radius:6px;font-size:12px;font-weight:700;line-height:20px}
+.lok{background:var(--lokb);color:var(--lok)}.llo{background:var(--lwb);color:var(--lw);border-style:dashed}.lbad{background:var(--leb);color:var(--le)}
+.lmsg{margin:12px 0 0;padding:9px 12px;border-left:4px solid var(--lbi);border-radius:8px;background:var(--ln);font-size:14px;overflow-wrap:anywhere}
+.lmsg:empty{display:none}
+.lmsg.err{border-color:var(--le);background:var(--leb);color:var(--le)}
+.lmsg.ok{border-color:var(--lok);background:var(--lokb);color:var(--lok)}
+#lwa summary{cursor:pointer;margin:12px 0 0;padding:10px 0;font-weight:600;color:var(--lp)}
+@media(pointer:coarse){#lwa button,#lwa input{min-height:44px}}
+</style>
+<div id=lwa>
+<div class=lc>
+<h3 class=lh>LoRaWAN node<span id=lver>API -</span></h3>
+<div class=lsm>One LoRaWAN device (OTAA, class A, 433 MHz) for the apps on this Tasmota. Apps such as the Ferraris reader send through it; nothing is sent while it is off.</div>
+<dl id=lst class=lst><dt>Status</dt><dd>-</dd></dl>
+<div class=lbar>
+<button id=lbOn class=p>Switch on</button>
+<button id=lbJoin>Join now</button>
+<button id=lbFg class=d>Forget session</button>
+<button id=lbRf class=q>Refresh</button>
+</div>
+<div id=lm1 class=lmsg role=status></div>
+</div>
+<div class=lc>
+<h3 class=lh>Device keys</h3>
+<div class=lsm>From your network server (for a Tasmota LoRaWAN bridge: the same AppKey as its <code>LoRaWanAppKey&lt;n&gt;</code>).
+They are stored on this device in <code>/lorawan_keys.json</code>. This page never shows the AppKey again: to change the keys, enter all three.
+The same keys again keep the session; different keys forget it (the next join uses them).</div>
+<div id=lkst class=lsm style="margin-top:8px">-</div>
+<details id=lkd><summary>Enter keys</summary>
+<div class=lg>
+<label class=lf>DevEUI<input type=text id=lkd1 autocomplete=off spellcheck=false maxlength=23 placeholder="16 hex digits"></label>
+<label class=lf>JoinEUI (AppEUI)<input type=text id=lkj autocomplete=off spellcheck=false maxlength=23 placeholder="16 hex digits"></label>
+<label class="lf lfw">AppKey<input type=password id=lka autocomplete=off spellcheck=false maxlength=47 placeholder="32 hex digits"><small>Secret. Sent once to the device, never returned.</small></label>
+</div>
+<div class=lbar><button id=lbK class=p>Save keys</button></div>
+</details>
+<div id=lm2 class=lmsg role=status></div>
+<div class=lsm style="margin-top:10px">Note: like every file, the key file can still be downloaded with Tasmota's file manager (Consoles, Manage File system). Set a web password.</div>
+</div>
+</div>
+<script>
+(function(){
+var S=null,fg=0,fgT=null;
+function $(i){return document.getElementById(i)}
+function esc(s){return String(s).replace(/[&<>"']/g,function(c){return '&#'+c.charCodeAt(0)+';'})}
+function api(u,b){
+ var o=b?{method:'POST',headers:{'Content-Type':'application/x-www-form-urlencoded'},body:'j='+encodeURIComponent(JSON.stringify(b))}:{};
+ return fetch(u,o).then(function(r){if(!r.ok)throw new Error('HTTP '+r.status);return r.json()});
+}
+function msg(id,t,e){var m=$(id);m.textContent=t||'';m.className='lmsg'+(e==2?' ok':e?' err':'')}
+function dur(ms){var s=Math.round(ms/1000);return s<90?s+' s':Math.round(s/60)+' min'}
+function when(t){return t?new Date(t*1000).toLocaleString():'-'}
+function tag(c,t){return '<span class="lt '+c+'">'+t+'</span>'}
+function show(s){
+ if(s)S=s;s=S;if(!s)return;
+ $('lver').textContent='API '+s.api;
+ var r=[];function add(k,v){r.push('<dt>'+k+'</dt><dd>'+v+'</dd>')}
+ var st=!s.on?tag('llo','off'):!s.keys?tag('lbad','no keys'):!s.radio_ok?tag('lbad','radio outside limits'):s.joined?tag('lok','joined'):s.joining?tag('llo','joining'):tag('llo','not joined');
+ add('Status',st+(s.on&&!s.joined&&!s.joining&&s.keys?' <small>It joins when an app wants to send, or with Join now.</small>':''));
+ if(s.devaddr)add('Device address','<span class=lmo>'+esc(s.devaddr)+'</span>');
+ if(s.fcnt!=null)add('Frame counter','next uplink FCnt '+s.fcnt);
+ var u=s.last_up;add('Last uplink',u?when(u.utc)+' (FPort '+u.fport+', FCnt '+u.fcnt+', '+u.size+' bytes, '+u.airtime_ms+' ms)':'none since the device started');
+ add('Next allowed frame',s.next_tx_ms>0?'in '+dur(s.next_tx_ms)+' (duty cycle)':'now');
+ if(s.next_join_s!=null&&s.want_join)add('Next join','in about '+dur(s.next_join_s*1000));
+ if(s.holds&&s.holds.length)add('Held by',esc(s.holds.join(', ')));
+ if(s.queue&&s.queue.length)add('Waiting','FPort '+esc(s.queue.join(', ')));
+ add('Sent since start',s.frames+' frames, '+(s.airtime_ms/1000).toFixed(1)+' s on air ('+(s.airtime_1h_ms/1000).toFixed(1)+' s in the last hour)');
+ var R=s.radio||{};
+ add('Radio',esc(typeof R.Frequency=='number'?+R.Frequency.toFixed(3):R.Frequency)+' MHz, SF'+esc(R.SpreadingFactor)+', '+esc(R.Bandwidth)+' kHz, CR 4/'+esc(R.CodingRate4)+', '+esc(R.OutputPower)+' dBm '+(s.radio_ok?tag('lok','inside limits'):tag('lbad','outside 433.05-434.79 MHz / 10 dBm')));
+ if(s.rssi!=null)add('Last received','RSSI '+esc(s.rssi)+' dBm, SNR '+esc(s.snr)+' dB');
+ add('Last error',s.err?'<span style="color:var(--le)">'+esc(s.err)+'</span>':'none');
+ $('lst').innerHTML=r.join('');
+ $('lkst').innerHTML=s.keys?'Keys set: <b>yes</b>, DevEUI <b class=lmo>'+esc(s.deveui)+'</b>':'Keys set: <b>no</b>';
+ $('lbOn').textContent=s.on?'Switch off':'Switch on';$('lbOn').className=s.on?'':'p';
+ $('lbJoin').disabled=!s.on||!s.keys;$('lbFg').disabled=!s.joined;
+}
+function act(a,done){
+ return api('/lw_do',{act:a}).then(function(r){show(r.st);if(r.err)throw new Error(r.err);msg('lm1',done,2)}).catch(function(e){msg('lm1',e.message,1)});
+}
+$('lbOn').onclick=function(){var on=S&&S.on;act(on?'off':'on',on?'Switched off. Nothing is sent.':'Switched on.')};
+$('lbJoin').onclick=function(){act('join','Join Request sent (or waiting for the duty cycle). The answer takes about 6 s; press Refresh.')};
+$('lbFg').onclick=function(){ // two steps instead of a dialog
+ if(!fg){fg=1;$('lbFg').textContent='Press again to forget';clearTimeout(fgT);fgT=setTimeout(function(){fg=0;$('lbFg').textContent='Forget session'},5000);return}
+ fg=0;clearTimeout(fgT);$('lbFg').textContent='Forget session';act('forget','Session forgotten. The next join starts a new one.');
+};
+$('lbRf').onclick=function(){api('/lw_st').then(function(s){show(s);msg('lm1','')}).catch(function(e){msg('lm1','Refresh failed: '+e.message,1)})};
+$('lbK').onclick=function(){
+ var k={deveui:$('lkd1').value.trim(),joineui:$('lkj').value.trim(),appkey:$('lka').value.trim()},h=/^[0-9A-Fa-f :]+$/;
+ if(!h.test(k.deveui)||!h.test(k.joineui)||!h.test(k.appkey)){msg('lm2','Enter all three keys as hex digits (0-9, A-F).',1);return}
+ $('lbK').disabled=true;
+ api('/lw_keys',k).then(function(r){if(r.err)throw new Error(r.err);$('lkd1').value=$('lkj').value=$('lka').value='';show(r.st);
+  msg('lm2','Keys saved on the device.'+(r.st.on?'':' Switch the node on to use them.'),2)})
+ .catch(function(e){msg('lm2','Keys not saved: '+e.message,1)}).then(function(){k=null;$('lbK').disabled=false});
+};
+api('/lw_st').then(show).catch(function(e){msg('lm1','Status: '+e.message,1)});
+setInterval(function(){if(!document.hidden)api('/lw_st').then(show).catch(function(){})},10000);
+})();
+</script>
