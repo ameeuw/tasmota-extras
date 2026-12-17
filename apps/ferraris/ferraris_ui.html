@@ -5,9 +5,10 @@
 #fer button.s:disabled{opacity:.45}
 #fer .bar{display:flex;flex-wrap:wrap;gap:5px;align-items:center;margin:6px 0}
 #fer fieldset{margin:8px 0;padding:6px 8px}
-#fer input[type=number],#fer input[type=text],#fer select{width:5em;padding:2px;font-size:13px;margin:0}
+#fer input[type=number],#fer input[type=text],#fer input[type=password],#fer select{width:5em;padding:2px;font-size:13px;margin:0}
 #fer input[type=checkbox]{width:auto;margin:0 3px 0 0}
 #fer label{white-space:nowrap}
+#fer [hidden]{display:none}
 #fpic{position:relative;width:100%;background:#111;user-select:none;-webkit-user-select:none;touch-action:none;overflow:hidden}
 #fpic img{display:block;width:100%;pointer-events:none}
 #fpic .ph{color:#888;padding:40px 10px;text-align:center}
@@ -32,6 +33,16 @@
 #fmsg{min-height:1.3em;font-size:13px}
 #fmsg.err{color:#f66}
 .fsm{font-size:12px;color:#aaa}
+.fpx{position:absolute;border:2px dashed #3d3;box-sizing:border-box;pointer-events:none;z-index:4}
+.fpx.bad{border-color:#f55}
+.fpx span{position:absolute;left:-2px;bottom:100%;font:bold 11px/13px monospace;background:#3d3;color:#000;padding:0 2px}
+.fpx.bad span{background:#f55}
+#flMsg{min-height:1.3em;font-size:13px}
+#flMsg.err{color:#f66}
+#flOut ul{margin:2px 0;padding-left:1.2em}
+#flOut .e{color:#f66}
+#flOut .w{color:#e90}
+#fer label.wrap{white-space:normal}
 </style>
 <div id=fer>
 <div class=bar>
@@ -51,6 +62,28 @@
 <span class=fsm>drag = move, yellow corner = resize, arrows = move 1 px (shift: resize)</span>
 </div>
 <table id=ftab><thead><tr><th>#</th><th>row</th><th>order</th><th>x</th><th>y</th><th>w</th><th>h</th><th>w:h</th><th>test</th></tr></thead><tbody></tbody></table>
+<fieldset><legend><b>&nbsp;Auto-configuration (LLM)&nbsp;</b></legend>
+<div class=fsm>Takes a fresh picture and sends it <b>from this browser</b> to the provider below, which returns the digit boxes.
+The picture leaves your network and can show the meter number. The API key is used for that one request only;
+it is never sent to this device.</div>
+<div class=bar>
+<label>Provider <select id=flProv style='width:11em'></select></label>
+<label>Model <input type=text id=flModel style='width:12em' autocomplete=off spellcheck=false></label>
+</div>
+<div class=bar>
+<label>API key <input type=password id=flKey style='width:17em' autocomplete=off spellcheck=false></label>
+<label title='Off: the key is forgotten when you leave this page. On: it is kept in the local storage of this browser (not on the device)'><input type=checkbox id=flRem>remember in this browser</label>
+</div>
+<div class=bar>
+<label title='Optional. Digits per counter row, top to bottom, including decimal places, e.g. 6,6. Empty: the model counts them'>Digits per row <input type=text id=flDig style='width:6em' placeholder=auto autocomplete=off></label>
+<button class=s id=flGo>Start autoconfig</button>
+<button class=s id=flApply hidden title='Use the proposed boxes and save them to ferraris.json'>Apply</button>
+<button class=s id=flDiscard hidden>Discard</button>
+<button class=s id=flUndo hidden title='Save the configuration that was active before Apply again'>Undo</button>
+</div>
+<div id=flMsg></div>
+<div id=flOut class=fsm></div>
+</fieldset>
 <fieldset><legend><b>&nbsp;Test read&nbsp;</b></legend><div id=fres class=fsm>Press <i>Test read</i> to recognise the digits with the current boxes (takes about 13 s).</div></fieldset>
 <fieldset><legend><b>&nbsp;Settings&nbsp;</b></legend>
 <div class=bar>
@@ -68,6 +101,45 @@
 </fieldset>
 <fieldset><legend><b>&nbsp;Last reading&nbsp;</b></legend><div id=flast class=fsm>-</div></fieldset>
 </div>
+<!-- Instructions sent to the model together with the picture (LLM auto-configuration).
+     {{W}}, {{H}} and {{HINT}} are filled in by llmPrompt() below. -->
+<script type="text/plain" id=flPrompt>
+This photo comes from a small camera mounted in front of an electricity meter. A reader on the camera
+board cuts one small window per counter digit out of every frame and classifies it, so it has to know
+where each digit is. Your task is to locate the digits. A program parses your answer and, after the
+user has checked a preview, turns it into the reader's configuration.
+
+The image is exactly {{W}} x {{H}} pixels. Give every coordinate as an absolute integer pixel position
+in this image: x runs to the right from 0 at the left edge, y runs down from 0 at the top edge.
+
+What to find
+- Registers: the mechanical counters (rows of number drums) that show energy in kWh. A meter has one
+  register, or two on a dual-tariff meter (often labelled I and II, 1 and 2, or T1 and T2). List them
+  from top to bottom. Use the label printed next to a register as its name; if you see none, name
+  them "I", "II", ... in order.
+- Digits: every drum position of a register from left to right, including decimal drums (these often
+  have a red frame or background, or a tick scale beside them). {{HINT}}
+- Only the counter drums count. Leave out everything else that carries digits or text: the type
+  plate, serial and meter numbers, "kWh", ratings, the year, barcodes, and the rotating disc.
+
+The box for one digit
+- A tight box around the digit glyph itself: x and y are its top-left corner, w and h its size. The
+  program adds the margin it needs, so add none yourself.
+- A drum that is turning shows parts of two digits. Box the place where a settled digit would sit:
+  the same size and vertical position as its neighbours in the row, centred in that drum's window.
+  Give "?" as its value.
+- The digits of one register have the same size and even spacing. Use that to place a digit that is
+  partly hidden by glare or a reflection, and mention it in "problems".
+- "value" is the digit you read, "0" to "9", or "?" if it cannot be read. It is shown to the user as
+  a check and is not used for the configuration.
+
+When you are not sure
+Do not guess. If the picture does not show a meter counter, or is too dark, blurred or cut off to
+locate the digits, return "found": false with an empty "registers" list and say why in "problems".
+If you found the registers but something is doubtful (a digit count, a hidden digit, a register
+partly outside the picture), return what you found, lower "confidence", and describe each doubt in
+one short sentence in "problems". Leave "problems" empty when there are none.
+</script>
 <script>
 (function(){
 var M={6:[320,240],8:[400,296],10:[640,480],11:[800,600]};
@@ -137,6 +209,7 @@ function render(){
  });
  tb.innerHTML=h;
  $('fbDel').disabled=S<0;
+ llmDraw();
 }
 function clamp(b){
  b.w=Math.max(4,Math.min(Math.round(b.w),FW));b.h=Math.max(4,Math.min(Math.round(b.h),FH));
@@ -145,7 +218,7 @@ function clamp(b){
 function changed(){setDirty(true);B.forEach(function(b){delete b.pd});}
 // ---------------------------------------------------------------- picture
 function snap(){
- var m=$('fmode').value,i=$('fimg');$('fbSnap').disabled=true;msg('taking picture...');
+ var m=$('fmode').value,i=$('fimg');llmDrop();$('fbSnap').disabled=true;msg('taking picture...');
  i.onload=function(){$('fph').style.display='none';$('fbSnap').disabled=false;msg('picture '+i.naturalWidth+'x'+i.naturalHeight+' at '+new Date().toLocaleTimeString());render()};
  i.onerror=function(){$('fbSnap').disabled=false;msg('camera error',1)};
  i.src='/fer_snap?mode='+m+'&t='+Date.now();
@@ -262,6 +335,232 @@ $('fbRev').onclick=function(){
  api('/fer_cfg?reload=1').then(function(r){fromCfg(r.cfg);msg('reloaded ferraris.json');snap()}).catch(function(e){msg('revert failed: '+e.message,1)});
 };
 $('fbSnap').onclick=snap;
+// ---------------------------------------------------------------- LLM auto-configuration
+// The browser sends a fresh picture straight to the provider and gets the digit boxes back. The
+// device only delivers the picture and later receives the result through the normal /fer_save;
+// the API key never reaches it.
+//
+// To add a provider, add one entry to PROV:
+//   name, model (default), url, headers(key), build(model,prompt,jpegBase64,schema) -> request body,
+//   errmsg(json) -> the provider's error text, parse(json) -> {text,usage}; parse throws an Error
+//   when the model refused or the answer was cut off.
+var LLM_SCHEMA={type:'object',additionalProperties:false,required:['found','registers','confidence','problems'],properties:{
+ found:{type:'boolean',description:'true if at least one counter register was located'},
+ registers:{type:'array',description:'counter registers from top to bottom',items:{type:'object',additionalProperties:false,required:['name','digits'],properties:{
+  name:{type:'string',description:'label printed next to the register, e.g. I or II'},
+  digits:{type:'array',description:'drum positions from left to right, decimal drums included',items:{type:'object',additionalProperties:false,required:['x','y','w','h','value'],properties:{
+   x:{type:'integer',description:'left edge of the glyph, pixels'},y:{type:'integer',description:'top edge of the glyph, pixels'},
+   w:{type:'integer',description:'glyph width, pixels'},h:{type:'integer',description:'glyph height, pixels'},
+   value:{type:'string',description:'the digit read, 0-9, or ? if unreadable or turning'}}}}}}},
+ confidence:{type:'string',enum:['high','medium','low']},
+ problems:{type:'array',description:'one short sentence per doubt; empty if none',items:{type:'string'}}}};
+var PROV={
+ anthropic:{name:'Anthropic (Claude)',model:'claude-opus-5-5',url:'https://api.anthropic.com/v1/messages',
+  headers:function(key){return {'content-type':'application/json','x-api-key':key,'anthropic-version':'2026-10-21',
+   'anthropic-dangerous-direct-browser-access':'true'}}, // the API accepts a browser (CORS) request only with this header
+  build:function(model,prompt,b64,schema){return {model:model,max_tokens:16000,
+   output_config:{effort:'high',format:{type:'json_schema',schema:schema}},
+   messages:[{role:'user',content:[{type:'image',source:{type:'base64',media_type:'image/jpeg',data:b64}},{type:'text',text:prompt}]}]}},
+  errmsg:function(j){return j&&j.error&&j.error.message?String(j.error.message):''},
+  parse:function(j){
+   if(j.stop_reason=='refusal')throw new Error('the model declined the request'+(j.stop_details&&j.stop_details.explanation?' ('+j.stop_details.explanation+')':''));
+   if(j.stop_reason=='max_tokens')throw new Error('the answer was cut off (output limit reached); try again');
+   var t=(Array.isArray(j.content)?j.content:[]).filter(function(b){return b&&b.type=='text'}).map(function(b){return b.text}).join('');
+   if(!t)throw new Error('the answer contains no text (stop reason: '+j.stop_reason+')');
+   var u=j.usage||{};
+   return {text:t,usage:'tokens: '+u.input_tokens+' in, '+u.output_tokens+' out'};
+  }}
+};
+var LLM_MARGIN=1.4; // crop window height = glyph height x this; the window is 20:32 like the classifier input
+var LLM_ROMAN=['I','II','III','IV'];
+var LP=null,LPREV=null,lbusy=false,lurl=null;
+function lmsg(t,e){var m=$('flMsg');m.textContent=t||'';m.className=e?'err':''}
+function lstore(k,v){try{if(v===undefined)return localStorage.getItem(k);if(v===null)localStorage.removeItem(k);else localStorage.setItem(k,v)}catch(e){}return null}
+function lkeyName(){return 'fer_llm_key:'+$('flProv').value}
+function llmPrompt(w,h,hint){
+ var t=hint?'The user expects '+hint.length+' register'+(hint.length>1?'s':'')+' with '+hint.join(' and ')+' digits (top to bottom). If the picture disagrees, report what you see and explain it in "problems".':
+  'Count the drums you see; do not assume a number.';
+ return $('flPrompt').textContent.trim().replace(/\{\{W\}\}/g,w).replace(/\{\{H\}\}/g,h).replace('{{HINT}}',t);
+}
+function llmHint(s){ // "6,6" -> [6,6]; empty -> null
+ s=s.trim();if(!s||s.toLowerCase()=='auto')return null;
+ var a=s.split(/[,;\s]+/).map(Number);
+ if(a.length>4||a.some(function(n){return !(n>=1&&n<=12&&n==Math.round(n))}))throw new Error('Digits per row: use numbers from 1 to 12 separated by commas (at most 4 rows), or leave it empty');
+ return a;
+}
+function llmHttp(st,d){
+ var m=st==401?'the provider rejected the API key (HTTP 401). Check the key':
+  st==403?'this API key is not allowed to do that (HTTP 403)':
+  st==404?'model not found or not available for this key (HTTP 404). Check the model name':
+  st==429?'rate or spend limit reached (HTTP 429). Wait a moment and try again':
+  st==413?'the request is too large for the provider (HTTP 413)':
+  st==400?'the provider rejected the request (HTTP 400)':
+  st>=500?'the provider has a problem or is overloaded (HTTP '+st+'). Try again later':'the provider answered HTTP '+st;
+ return m+(d?'. Provider message: '+d.slice(0,300):'');
+}
+function llmAsk(p,key,model,prompt,b64){
+ var ac=new AbortController(),to=setTimeout(function(){ac.abort()},180000);
+ return fetch(p.url,{method:'POST',headers:p.headers(key),body:JSON.stringify(p.build(model,prompt,b64,LLM_SCHEMA)),
+   signal:ac.signal,credentials:'omit',cache:'no-store',referrerPolicy:'no-referrer'})
+  .then(function(r){return r.text().then(function(t){
+    var j=null;try{j=JSON.parse(t)}catch(e){}
+    if(!r.ok)throw new Error(llmHttp(r.status,p.errmsg(j)));
+    if(!j||typeof j!='object')throw new Error('the provider did not answer with JSON');
+    return p.parse(j)})},
+   function(e){throw new Error(e&&e.name=='AbortError'?'no answer from the provider within 180 s':
+    'could not reach '+p.url.split('/')[2]+' (no internet, blocked by the browser or an extension, or refused by CORS)')})
+  .then(function(x){clearTimeout(to);return x},function(e){clearTimeout(to);throw e});
+}
+function med(a){a=a.slice().sort(function(p,q){return p-q});var n=a.length;return n%2?a[(n-1)/2]:(a[n/2-1]+a[n/2])/2}
+// Validate the model's answer and turn the glyph boxes into crop windows.
+// Returns {errors,warnings,problems,conf,rows:[{name,boxes:[{x,y,w,h,v}]}]}; any error blocks Apply.
+function llmCheck(res,W,H,hint){
+ var o={errors:[],warnings:[],problems:[],conf:'?',rows:[]},E=o.errors,Wn=o.warnings;
+ if(!res||typeof res!='object'||typeof res.found!='boolean'||!Array.isArray(res.registers)||!Array.isArray(res.problems)){
+  E.push('the answer does not have the expected fields');return o}
+ o.problems=res.problems.filter(function(s){return typeof s=='string'&&s}).slice(0,10).map(function(s){return s.slice(0,300)});
+ if(['high','medium','low'].indexOf(res.confidence)>=0)o.conf=res.confidence;
+ if(!res.found||!res.registers.length){E.push('the model found no meter counter in the picture');return o}
+ if(res.registers.length>4){E.push(res.registers.length+' registers found (at most 4 are supported)');return o}
+ res.registers.forEach(function(g,ri){
+  var nm='register '+(ri+1),ds=[];
+  if(!g||typeof g!='object'||!Array.isArray(g.digits)||!g.digits.length){E.push(nm+': no digits');return}
+  if(g.digits.length>12){E.push(nm+': '+g.digits.length+' digits (at most 12 are supported)');return}
+  g.digits.forEach(function(d,di){
+   var dn=nm+' digit '+(di+1);
+   if(!d||typeof d!='object'||![d.x,d.y,d.w,d.h].every(function(v){return typeof v=='number'&&isFinite(v)})){E.push(dn+': not a box');return}
+   var b={x:Math.round(d.x),y:Math.round(d.y),w:Math.round(d.w),h:Math.round(d.h),v:/^[0-9]$/.test(d.value)?d.value:'?'};
+   if(b.w<3||b.h<6)E.push(dn+': box too small ('+b.w+'x'+b.h+' px)');
+   else if(b.x<0||b.y<0||b.x+b.w>W||b.y+b.h>H)E.push(dn+': box is outside the '+W+'x'+H+' picture');
+   else if(b.h>H/2||b.w>b.h*1.2)E.push(dn+': implausible glyph size ('+b.w+'x'+b.h+' px)');
+   else ds.push(b);
+  });
+  if(ds.length!=g.digits.length)return;
+  var srt=ds.slice().sort(function(p,q){return p.x+p.w/2-q.x-q.w/2});
+  if(srt.some(function(b,i){return b!=ds[i]}))Wn.push(nm+': the digits were not listed left to right; sorted by x');
+  var mh=med(srt.map(function(b){return b.h})),mcy=med(srt.map(function(b){return b.y+b.h/2}));
+  srt.forEach(function(b,i){
+   if(Math.abs(b.y+b.h/2-mcy)>mh*0.75)E.push(nm+' digit '+(i+1)+': not on one line with the rest of the row');
+   else if(b.h<mh*0.6||b.h>mh*1.6)Wn.push(nm+' digit '+(i+1)+': height '+b.h+' px differs from the row ('+mh+' px); the row height is used');
+   if(i&&b.x<srt[i-1].x+srt[i-1].w)E.push(nm+': digits '+i+' and '+(i+1)+' overlap');
+  });
+  if(srt.length>2){
+   var pt=srt.slice(1).map(function(b,i){return b.x+b.w/2-srt[i].x-srt[i].w/2});
+   if(Math.max.apply(null,pt)>1.6*Math.min.apply(null,pt))Wn.push(nm+': uneven digit spacing, a digit may be missing or doubled');
+  }
+  // one window size per row (median glyph height), centred on each glyph
+  var ch=Math.round(mh*LLM_MARGIN),cw=Math.round(ch*20/32),moved=false;
+  if(cw>W||ch>H){E.push(nm+': digits too large for the picture');return}
+  var bx=srt.map(function(b){
+   var x=Math.round(b.x+b.w/2-cw/2),y=Math.round(b.y+b.h/2-ch/2),
+    x2=Math.max(0,Math.min(x,W-cw)),y2=Math.max(0,Math.min(y,H-ch));
+   if(x2!=x||y2!=y)moved=true;
+   return {x:x2,y:y2,w:cw,h:ch,v:b.v};
+  });
+  if(moved)Wn.push(nm+': a digit sits at the edge of the picture; its window was moved inside');
+  var name=String(g.name==null?'':g.name).replace(/[^A-Za-z0-9._\- ]/g,'').trim().slice(0,8);
+  o.rows.push({name:name||LLM_ROMAN[ri],boxes:bx,y0:bx[0].y,y1:bx[0].y+ch});
+ });
+ if(E.length)return o;
+ var ord=o.rows.slice().sort(function(p,q){return p.y0-q.y0});
+ if(ord.some(function(r,i){return r!=o.rows[i]})){Wn.push('the registers were not listed top to bottom; sorted by y');o.rows=ord}
+ o.rows.forEach(function(r,i){
+  if(i&&r.y0<o.rows[i-1].y1)E.push('registers '+i+' and '+(i+1)+' overlap');
+  if(o.rows.some(function(q,k){return k<i&&q.name==r.name})){o.rows.forEach(function(q,k){q.name=LLM_ROMAN[k]})}
+ });
+ var cnt=o.rows.map(function(r){return r.boxes.length});
+ if(cnt.reduce(function(a,b){return a+b},0)>24)E.push('more than 24 digits in total');
+ if(hint&&cnt.join(',')!=hint.join(','))E.push('found '+cnt.join(',')+' digits per row, but '+hint.join(',')+' were expected');
+ if(o.conf=='low')Wn.push('the model reports low confidence');
+ return o;
+}
+function llmDraw(){ // preview boxes on the picture (called from render)
+ var p=$('fpic'),k=scale();
+ Array.prototype.slice.call(p.querySelectorAll('.fpx')).forEach(function(e){e.remove()});
+ if(!LP)return;
+ LP.rows.forEach(function(r){r.boxes.forEach(function(b){
+  var e=document.createElement('div'),s=document.createElement('span');
+  e.className='fpx'+(LP.errors.length?' bad':'');place(e,b,k);s.textContent=b.v;e.appendChild(s);p.appendChild(e);
+ })});
+}
+function llmList(o,title,items,c){
+ if(!items.length)return;
+ var d=document.createElement('div'),u=document.createElement('ul');d.textContent=title;if(c)d.className=c;
+ items.forEach(function(t){var li=document.createElement('li');li.textContent=t;u.appendChild(li)});
+ d.appendChild(u);o.appendChild(d);
+}
+function llmShow(){
+ var o=$('flOut');o.textContent='';
+ var ok=!LP.errors.length,d=document.createElement('div');
+ d.textContent=LP.rows.length?'Proposal: '+LP.rows.map(function(r){return r.name+' = '+r.boxes.map(function(b){return b.v}).join('')+' ('+r.boxes.length+' digits)'}).join(', ')+
+  '. Confidence: '+LP.conf+'. '+LP.usage:'No proposal. '+LP.usage;
+ o.appendChild(d);
+ llmList(o,'Not usable:',LP.errors,'e');
+ llmList(o,'Notes from the model:',LP.problems);
+ llmList(o,'Checks:',LP.warnings,'w');
+ $('flApply').hidden=!ok;$('flDiscard').hidden=false;
+ lmsg(ok?'Check the dashed boxes on the picture (the model\'s reading is shown above each), then press Apply.':
+  'The answer did not pass the checks; nothing was changed.',!ok);
+ render();
+}
+function llmDrop(){ // forget a proposal that was not applied
+ if(!LP)return;LP=null;$('flApply').hidden=true;$('flDiscard').hidden=true;$('flOut').textContent='';llmDraw();
+}
+function llmCur(){ // the saved configuration as a /fer_save body (for Undo)
+ return {rois:C.rois,rows:C.rows||[C.rois.length],names:(C.names&&C.names.length?C.names:['I','II']).slice(),mode:C.mode,
+  frames:C.frames||1,bgr:!!C.bgr,thr:C.thr!=null?C.thr:0.6,auto:C.auto||0};
+}
+$('flGo').onclick=function(){
+ if(lbusy||!C)return;
+ var p=PROV[$('flProv').value],key=$('flKey').value.trim(),model=$('flModel').value.trim(),hint,m=+$('fmode').value,w=FW,h=FH;
+ try{hint=llmHint($('flDig').value)}catch(e){lmsg(e.message,1);return}
+ if(!key){lmsg('Enter an API key for '+p.name+'.',1);return}
+ if(!model){lmsg('Enter a model name.',1);return}
+ lstore(lkeyName(),$('flRem').checked?key:null);
+ llmDrop();lbusy=true;$('flGo').disabled=true;$('fbSnap').disabled=true;lmsg('taking picture...');
+ var t0=Date.now(),tick=null;
+ fetch('/fer_snap?mode='+m+'&t='+t0).then(function(r){if(!r.ok)throw new Error('camera error (HTTP '+r.status+')');return r.blob()})
+ .then(function(bl){
+  return Promise.all([
+   new Promise(function(ok,no){var f=new FileReader();f.onload=function(){ok(String(f.result).split(',')[1])};f.onerror=function(){no(new Error('could not read the picture'))};f.readAsDataURL(bl)}),
+   new Promise(function(ok,no){var i=$('fimg');if(lurl)URL.revokeObjectURL(lurl);lurl=URL.createObjectURL(bl);
+    i.onload=function(){$('fph').style.display='none';render();ok()};i.onerror=function(){no(new Error('the camera did not deliver a JPEG'))};i.src=lurl})]);
+ }).then(function(a){
+  var i=$('fimg');
+  if(i.naturalWidth!=w||i.naturalHeight!=h)throw new Error('the picture is '+i.naturalWidth+'x'+i.naturalHeight+', expected '+w+'x'+h);
+  tick=setInterval(function(){lmsg('picture sent, waiting for '+model+' ... '+Math.round((Date.now()-t0)/1000)+' s')},1000);
+  return llmAsk(p,key,model,llmPrompt(w,h,hint),a[0]);
+ }).then(function(r){
+  var res;try{res=JSON.parse(r.text)}catch(e){throw new Error('the model\'s answer is not valid JSON')}
+  clearInterval(tick);LP=llmCheck(res,w,h,hint);LP.usage=r.usage;llmShow();
+ }).catch(function(e){clearInterval(tick);lmsg('Autoconfig failed: '+e.message+'. Nothing was changed.',1)})
+ .then(function(){lbusy=false;$('flGo').disabled=false;$('fbSnap').disabled=false});
+};
+$('flDiscard').onclick=function(){llmDrop();lmsg('proposal discarded')};
+$('flApply').onclick=function(){
+ if(!LP||LP.errors.length)return;
+ var prev=llmCur(),rows=LP.rows;
+ N=rows.map(function(r){return r.name});B=[];
+ rows.forEach(function(r,ri){r.boxes.forEach(function(q,j){B.push({x:q.x,y:q.y,w:q.w,h:q.h,r:ri,o:j})})});
+ $('fnames').value=N.join(',');S=0;llmDrop();
+ api('/fer_save',body()).then(function(r){if(r.err)throw new Error(r.err);
+  LPREV=prev;fromCfg(r.cfg);$('flUndo').hidden=false;
+  lmsg('Applied and saved to ferraris.json. Run a Test read to check it; Undo brings the previous configuration back.');
+ }).catch(function(e){setDirty(true);render();lmsg('Apply: saving failed ('+e.message+'). The boxes are in the editor but not saved.',1)});
+};
+$('flUndo').onclick=function(){
+ if(!LPREV)return;
+ api('/fer_save',LPREV).then(function(r){if(r.err)throw new Error(r.err);
+  LPREV=null;$('flUndo').hidden=true;fromCfg(r.cfg);lmsg('Previous configuration restored and saved.');
+ }).catch(function(e){lmsg('Undo failed: '+e.message,1)});
+};
+$('flProv').onchange=function(){
+ $('flModel').value=PROV[this.value].model;
+ var k=lstore(lkeyName());$('flKey').value=k||'';$('flRem').checked=!!k;
+};
+$('flRem').onchange=function(){if(!this.checked)lstore(lkeyName(),null)};
+Object.keys(PROV).forEach(function(k){var o=document.createElement('option');o.value=k;o.textContent=PROV[k].name;$('flProv').appendChild(o)});
+$('flProv').onchange();
 // ---------------------------------------------------------------- start
 api('/fer_cfg').then(function(r){fromCfg(r.cfg);snap()}).catch(function(e){msg('config: '+e.message,1)});
 api('/fer_st').then(function(s){seq=s.seq;showLast(s.last);if(s.busy)msg('a read is running')}).catch(function(){});

@@ -17,7 +17,7 @@ commands), and it does not run on firmware built with the Berry `cam` module.
 | `autoexec.be` | yes | entry point; loads `ferraris.be` from the archive (or from `/` when installed as loose files) |
 | `ferraris.be` | yes | the app: camera, crops, TFL inference, commands, MQTT result |
 | `ferraris_ui.be` | yes | web UI driver and routes (`/ferraris`, `/fer_*`) |
-| `ferraris_ui.html` | yes | the page (inline CSS/JS, no CDN), streamed from the archive in 1 KB chunks |
+| `ferraris_ui.html` | yes | the page (inline CSS/JS, no CDN; includes the LLM auto-configuration and its prompt), streamed from the archive in 1 KB chunks |
 | `ferraris_default.json` | yes | bundled default config; **the ROIs are for one specific meter/camera mounting** and only an example |
 | `manifest.json` | yes | name/version for Tasmota's Extension Manager |
 | `tools/rgb2png.py`, `tools/draw_rois.py` | no | desktop helpers to inspect `FerrarisSnap` output (need Pillow) |
@@ -133,9 +133,95 @@ To check the ROIs offline: `FerrarisSnap`, download the two files via `/ufsd?dow
   the last-good values or MQTT.
 - **Settings**: confidence threshold, auto-read interval, frame size, frames to average, BGR, row names.
 - **Save** writes `/ferraris.json`. **Revert** re-reads it.
+- **Auto-configuration (LLM)**: lets a vision model find the digit boxes, see [below](#auto-configuration-with-an-llm).
 
 Routes: `GET /ferraris`, `GET /fer_cfg[?reload=1]`, `GET /fer_snap?mode=N`, `POST /fer_test j=<json>`,
 `GET /fer_st`, `GET /fer_crops.bmp`, `POST /fer_save j=<json>`.
+
+## Auto-configuration with an LLM
+
+Drawing the boxes by hand is the slow part of setting up a new meter or a moved camera. The
+**Auto-configuration (LLM)** block of the page does it with a vision model:
+
+1. Choose the provider, check the model name, and enter an API key for that provider.
+2. Optionally enter the digits per row (top to bottom, decimal places included, e.g. `6,6`). If the
+   field is empty the model counts the drums itself.
+3. **Start autoconfig**. The page takes a fresh picture at the selected frame size, sends it with the
+   instructions to the provider, checks the answer, and draws the proposed boxes dashed on the picture,
+   each with the digit the model read there.
+4. Compare the boxes with the picture, then **Apply**. This puts the boxes in the editor and saves them
+   to `/ferraris.json` (the same request as **Save**, so other unsaved settings on the page are saved
+   too). **Undo** saves the configuration that was active before Apply again. **Discard** drops a
+   proposal without changing anything.
+5. Run a **Test read** to see what the classifier makes of the new boxes.
+
+Nothing is changed on the device before Apply. An answer that fails a check is shown with the reason
+and cannot be applied.
+
+### Privacy and the API key
+
+- **The picture of your meter is sent to the provider you choose.** It can show the meter number, the
+  readings and whatever else the camera sees. Check the provider's data retention terms first.
+- The request goes from **your browser** straight to the provider. The device is not involved: it
+  needs no internet access, and the API key is never sent to it or stored on it.
+- The key is kept in the page's memory only. With **remember in this browser** (off by default) it is
+  stored in this browser's local storage for the device's address; unticking the box removes it.
+  The device page is plain HTTP, so use that option only on a network and computer you trust.
+- A key typed into a web page can be read by that page. Use a key with a low spend limit, or delete it
+  after the setup.
+
+### Providers
+
+| provider | default model | endpoint |
+|---|---|---|
+| Anthropic (Claude) | `claude-opus-5-5` | `POST https://api.anthropic.com/v1/messages` |
+
+The request asks for JSON output with a schema (`output_config.format`) and carries the header
+`anthropic-dangerous-direct-browser-access: true`, which the API requires for a request made from a
+browser. Organizations with zero data retention or HIPAA settings cannot make browser requests at
+all; the API then answers 401 with a message that starts with `CORS requests are not allowed`, and
+the page shows that message.
+
+Other providers are added in one place, the `PROV` table in `ferraris_ui.html`: `url`, default
+`model`, `headers(key)`, `build(model, prompt, jpegBase64, schema)` for the request body,
+`errmsg(json)` and `parse(json)` (returns the answer text and the token usage, and throws when the
+model refused or the answer was cut off). The provider must accept requests from a browser (CORS).
+
+### What the model is asked for
+
+The instructions are in the `<script type="text/plain" id=flPrompt>` block of `ferraris_ui.html`.
+The model gets the picture and its exact pixel size and returns:
+
+```json
+{"found": true,
+ "registers": [{"name": "I", "digits": [{"x": 222, "y": 192, "w": 17, "h": 27, "value": "0"}, ...]}, ...],
+ "confidence": "high",
+ "problems": []}
+```
+
+- `registers` are the counter rows from top to bottom, `digits` the drums from left to right;
+- each digit is a **tight box around the glyph** in pixels of the picture;
+- `value` is what the model read (`?` for a turning or unreadable drum); it is only displayed;
+- `problems` lists the model's doubts and is shown as notes;
+- `found: false` means it saw no counter.
+
+The page turns the glyph boxes into crop windows: per row one window size, 1.4 x the median glyph
+height and 20:32 wide, centred on each glyph.
+
+Checks before Apply is offered:
+- the answer has the expected fields;
+- 1-4 registers, 1-12 digits each, at most 24 in total;
+- every box lies inside the picture and has a plausible size;
+- the digits of a row are on one line and do not overlap;
+- registers do not overlap;
+- the digit count matches "Digits per row" if that was given.
+
+Shown as warnings only: uneven spacing, a glyph height that differs from its row, a window that had
+to be moved inside the picture, wrong listing order (it is sorted), low confidence.
+
+Errors are reported as they are, with the provider's message: rejected key (401), unknown model (404),
+rate or spend limit (429), provider overloaded (5xx), no connection or a blocked request, a declined
+request, a truncated or malformed answer.
 
 ## Config format (`ferraris.json`)
 
