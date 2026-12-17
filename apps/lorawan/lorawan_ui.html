@@ -7,6 +7,7 @@
 --lok:#74d992;--lokb:#173524;--lw:#f2b866;--lwb:#3a2c12;--le:#ff9288;--leb:#41201d}}
 #lwa{--mo:ui-monospace,Menlo,Consolas,monospace;width:min(640px,calc(100vw - 26px));margin:0 auto;text-align:left;font:15px/1.45 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Helvetica,Arial,sans-serif;color:var(--c_txt)}
 #lwa *{box-sizing:border-box}
+#lwa,:where(#lwa) div{padding:0}
 #lwa [hidden]{display:none}
 .lc{background:var(--ls);border:1px solid var(--lb);border-radius:12px;padding:16px;margin:0 0 14px}
 .lh{display:flex;align-items:center;gap:8px;margin:0 0 6px;font-size:17px;line-height:1.3}
@@ -96,7 +97,7 @@ function show(s){
  if(s.queue&&s.queue.length)add('Waiting','FPort '+esc(s.queue.join(', ')));
  add('Sent since start',s.frames+' frames, '+(s.airtime_ms/1000).toFixed(1)+' s on air ('+(s.airtime_1h_ms/1000).toFixed(1)+' s in the last hour)');
  var R=s.radio||{};
- add('Radio',esc(R.Frequency)+' MHz, SF'+esc(R.SpreadingFactor)+', '+esc(R.Bandwidth)+' kHz, CR 4/'+esc(R.CodingRate4)+', '+esc(R.OutputPower)+' dBm '+(s.radio_ok?tag('lok','inside limits'):tag('lbad','outside 433.05-434.79 MHz / 10 dBm')));
+ add('Radio',esc(typeof R.Frequency=='number'?+R.Frequency.toFixed(3):R.Frequency)+' MHz, SF'+esc(R.SpreadingFactor)+', '+esc(R.Bandwidth)+' kHz, CR 4/'+esc(R.CodingRate4)+', '+esc(R.OutputPower)+' dBm '+(s.radio_ok?tag('lok','inside limits'):tag('lbad','outside 433.05-434.79 MHz / 10 dBm')));
  if(s.rssi!=null)add('Last received','RSSI '+esc(s.rssi)+' dBm, SNR '+esc(s.snr)+' dB');
  add('Last error',s.err?'<span style="color:var(--le)">'+esc(s.err)+'</span>':'none');
  $('lst').innerHTML=r.join('');
