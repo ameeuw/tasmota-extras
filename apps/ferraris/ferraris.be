@@ -212,11 +212,14 @@ class Ferraris
     return w < 0 ? 0 : (w > 10000 ? 10000 : w)
   end
 
-  # switch the Tasmota light (not a relay); false if there is none
+  # switch the Tasmota light (not a relay); false if there is none. Sends nothing if the light is
+  # already in that state (each real change of the power state is a settings save with SetOption0 1)
   def light_power(on)
     import light
     try
-      if light.get() == nil return false end
+      var l = light.get()
+      if l == nil return false end
+      if l.find("power") == on return true end
       light.set({"power": on})
       return true
     except .. as e, m

@@ -69,7 +69,10 @@ Notes on this build:
    `*.tapp` in `/.extensions/` and `/` at boot, before `/autoexec.be`.
 3. Make sure no `/autoexec.be` still loads an older copy of `ferraris.be` (a second copy is detected
    and skipped, but an old loose version without that check would register everything twice).
-4. `Restart 1`. The main menu now has a **Ferraris meter** button.
+4. If the board has a light for the meter and the [light](#light) mode stays at `read` (default): run
+   `SetOption0 0` once (do not save the power state). Otherwise every switch of the light writes
+   Tasmota's settings to flash, see [Flash wear](#light).
+5. `Restart 1`. The main menu now has a **Ferraris meter** button.
 
 The app also runs as loose files: copy `autoexec.be`, `ferraris.be`, `ferraris_ui.be`,
 `ferraris_ui.html` (and optionally `ferraris_default.json`) to the root.
@@ -180,10 +183,15 @@ crop brightness reached the level of a permanently lit picture only after about 
 1200 ms: still 16 % brighter; 2000 and 3000 ms: same as permanently lit). Other cameras or lights may
 need a different value.
 
-**Flash wear:** with `SetOption0 1` (Tasmota default: save the power state) every switch of the light
-writes Tasmota's settings to flash (2 writes per reading; seen as `SaveCount` in `Status 1`). With
-light mode `read` and automatic reads, set `SetOption0 0` once; the light then also starts off after a
-power cut (with `PowerOnState 3`). The app logs a hint at start while `SetOption0` is on.
+**Flash wear (setup step):** with `SetOption0 1` (Tasmota default: save the power state) Tasmota copies
+the power state into its settings at the next save tick (every `SaveData` seconds, default 1 s) and
+writes the settings to flash whenever they changed. The light is on for about 2.5 s per picture, so
+every reading costs 2 settings writes (measured: `SaveCount` in `Status 1` +2 per test read, +0 while
+idle); with a read every minute that is about 2,900 writes a day. Every Tasmota path that switches the
+light (`Power`, `light.set`, `Dimmer`, `Color`) changes the saved settings, so the app cannot avoid it.
+Run `SetOption0 0` once: the power state is then not saved, nothing is written per reading, and with
+`PowerOnState 3` the light also starts off after a power cut. The app sends a power command only when
+the state really changes, and logs a hint at start while `SetOption0` is on.
 
 ## Auto-configuration with an LLM
 
