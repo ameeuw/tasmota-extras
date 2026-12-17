@@ -20,6 +20,10 @@
 #                             rebase, rebase_h, rebase_n, confirm, confirm_new)
 #   POST /fer_acc   j=<json>  {"row":0,"value":"059505"}: accept a value by hand -> {"acc":[..]} or {"err"}
 #   POST /fer_reset j=<json>  {"row":0} (or -1 = all rows): forget the accepted value -> {"acc":[..]}
+#   POST /fer_lw_keys j=<json> {"deveui","joineui","appkey"} (hex): WRITE-ONLY, stores the LoRaWAN keys in
+#                             the node's key file -> {"lw":<status>} or {"err"}; no route returns the keys
+#   /fer_save also takes lw, lw_space, lw_hb (LoRaWAN on/off, minutes); /fer_cfg has "lwset" (effective
+#   values), /fer_st has "lw" (status: keys yes/no, DevEUI, joined, last uplink, frame counter, error)
 
 import webserver
 import json
@@ -47,6 +51,7 @@ class FerrarisUI
     webserver.on("/fer_save", / -> self.h_save(), webserver.HTTP_POST)
     webserver.on("/fer_acc", / -> self.h_acc(), webserver.HTTP_POST)
     webserver.on("/fer_reset", / -> self.h_reset(), webserver.HTTP_POST)
+    webserver.on("/fer_lw_keys", / -> self.h_lw_keys(), webserver.HTTP_POST)
   end
 
   def send_json(s, code)
@@ -90,7 +95,9 @@ class FerrarisUI
     import global
     # pset: effective plausibility settings (defaults for keys an older ferraris.json does not have)
     var ps = global.FerrarisPlaus.settings(c, size(c["rows"]))
-    return json.dump({"cfg": c, "src": self.f.cfg_src, "auto_s": self.f.auto_s, "busy": self.f.busy, "pset": ps})
+    # lwset: effective LoRaWAN settings (the keys are never part of the config)
+    return json.dump({"cfg": c, "src": self.f.cfg_src, "auto_s": self.f.auto_s, "busy": self.f.busy, "pset": ps,
+                      "lwset": global.FerrarisLw.settings(c)})
   end
 
   def h_cfg()
@@ -182,6 +189,12 @@ class FerrarisUI
       return nil
     end
     for k : pv[0].keys() o[k] = pv[0][k] end
+    var lv = global.FerrarisLw.validate(p, global.FerrarisLw.settings(self.f.cfg))
+    if lv[1] != nil
+      self.send_json(json.dump({"err": lv[1]}))
+      return nil
+    end
+    for k : lv[0].keys() o[k] = lv[0][k] end
     return o
   end
 
@@ -207,7 +220,7 @@ class FerrarisUI
     var st = {"busy": f.busy, "test_run": f.job != nil && f.job["test"], "i": f.idx, "n": n,
               "el": f.busy ? tasmota.millis() - f.t0 : 0, "seq": f.test_seq, "err": f.err,
               "heap": tasmota.get_free_heap(), "auto_s": f.auto_s, "test": f.test, "last": f.last,
-              "acc": f.plaus_status(), "st_writes": f.st_writes}
+              "acc": f.plaus_status(), "st_writes": f.st_writes, "lw": f.lw.status()}
     self.send_json(json.dump(st))
   end
 
@@ -275,6 +288,17 @@ class FerrarisUI
     var e = self.f.reset_rows(i == -1 ? nil : i)
     if e != nil return self.send_json(json.dump({"err": e})) end
     self.send_json(json.dump({"acc": self.f.plaus_status()}))
+  end
+
+  # write-only: the keys go to the node's key file and are never sent back or logged
+  def h_lw_keys()
+    if !webserver.check_privileged_access() return nil end
+    var p = self.arg_map()
+    if p == nil return nil end
+    var e = self.f.lw.set_keys(p)
+    p = nil
+    if e != nil return self.send_json(json.dump({"err": e})) end
+    self.send_json(json.dump({"lw": self.f.lw.status()}))
   end
 end
 

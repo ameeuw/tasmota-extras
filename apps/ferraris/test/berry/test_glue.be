@@ -11,13 +11,19 @@ def check(c, m)
   global._n = global._n + 1
   if !c print("FAIL: " + m) global._fails = global._fails + 1 else print("ok: " + m) end
 end
-def log(s, l) if global.contains("_verbose") print("LOG " + s) end end
+global._logs = []
+def log(s, l) global._logs.push(str(s)) if global.contains("_verbose") print("LOG " + s) end end
 global.log = log
 class img_cls static RGB888 = 1 def init() end end
 global.img = img_cls
 class tasmota_cls
-  var ms, utc, timers, cmds, resp, published, drivers, wd, opt0
-  def init() self.ms = 100000 self.utc = 1765900000 self.timers = {} self.cmds = {} self.drivers = [] self.wd = "" self.opt0 = false end
+  var ms, utc, timers, cmds, resp, published, drivers, wd, opt0, lora, lora_cfg, rules
+  def init() self.ms = 100000 self.utc = 1765900000 self.timers = {} self.cmds = {} self.drivers = [] self.wd = "" self.opt0 = false
+    self.lora = [] self.rules = {}
+    self.lora_cfg = {"Region": "EU868", "Frequency": 433.0, "Bandwidth": 125.0, "SpreadingFactor": 9, "OutputPower": 10}
+  end
+  def add_rule(t, f, id) self.rules[id] = f end
+  def remove_rule(t, id) if self.rules.contains(id) self.rules.remove(id) end end
   def millis() return self.ms end
   def rtc() return {"utc": self.utc, "local": self.utc} end
   def time_str(t) return str(t) end
@@ -31,10 +37,27 @@ class tasmota_cls
   def publish_result(p, t) self.published = p end
   def get_option(n) return self.opt0 end
   def get_free_heap() return 1 end
-  def cmd(n, idx, p) self.resp = nil self.cmds[n](n, idx, p) return json.load(self.resp) end
+  def cmd(n, idx, p)
+    import string
+    if string.find(n, "LoRa") == 0
+      # radio driver: every command is recorded; a LoRaConfig with arguments applies them (and on the
+      # device sends one empty frame); the bare query answers like the driver (frequency 1 decimal)
+      var a = string.split(n, " ", 1)
+      if a[0] == "LoRaConfig"
+        if size(a) > 1 var j = json.load(a[1]) for k : j.keys() self.lora_cfg[k] = j[k] end self.lora.push(n) end
+        var c = {}
+        for k : self.lora_cfg.keys() c[k] = self.lora_cfg[k] end
+        c["Frequency"] = real(format("%.1f", self.lora_cfg["Frequency"]))
+        return {"LoRaConfig": c}
+      end
+      self.lora.push(n)
+      return {}
+    end
+    self.resp = nil self.cmds[n](n, idx, p) return json.load(self.resp)
+  end
   # advance the clocks; run due timers
   def run(s)
-    var end_ms = self.ms + s * 1000
+    var end_ms = self.ms + int(s * 1000)
     while true
       var best = nil
       for k : self.timers.keys() if self.timers[k][0] <= end_ms && (best == nil || self.timers[k][0] < self.timers[best][0]) best = k end end
@@ -193,5 +216,162 @@ check(F.plaus != nil && F.accepted()[0]["value"] == nil && F.accepted()[0]["name
 T.utc = 1000
 l = feed("059600", "02010")
 check(l["accepted"][0]["reason"] == "no_time", "clock not set: held")
+
+# ---------------------------------------------------------------- LoRaWAN (ferraris_lw.be + lorawan_node.be; radio and AES mocked)
+import string
+T.utc = 1797530000
+T.cmd("FerrarisSet", 1, '{"plaus":true}')
+var KF = global._OUT + "/lorawan_keys.json"
+var NF = global._OUT + "/lorawan_state.json"
+var FAKE = "00112233445566778899AABBCCDDEEFF"     # obviously fake test key
+var seen = []                                      # every answer of a route or command, searched for the key below
+def web(m, u, args) webserver.args = args != nil ? args : {} webserver.handlers[str(m) + u]() var r = webserver.take() seen.push(r) return r end
+def ups() var n = 0 for c : T.lora if string.find(c, "LoRaSend5 ") == 0 n += 1 end end return n end
+check(size(T.lora) == 0, "LoRaWAN off (default): no radio command at all since boot, through every read above")
+var lst = json.load(web(1, "/fer_st"))["lw"]
+check(lst["on"] == false && lst["keys"] == false && lst["avail"] == true && lst["loaded"] == false, "/fer_st lw: off, no keys")
+c = json.load(web(1, "/fer_cfg"))
+check(c["lwset"]["lw"] == false && c["lwset"]["lw_space"] == 15 && c["lwset"]["lw_hb"] == 60 && !c["cfg"].contains("lw"), "/fer_cfg lwset: defaults, nothing added to the config")
+r = T.cmd("FerrarisSet", 1, '{"lw_hb":3}')
+check(r["FerrarisSet"]["err"] != nil, "FerrarisSet validates lw_hb")
+check(json.load(web(2, "/fer_save", {"j": json.dump({"rois": F.cfg["rois"], "rows": F.cfg["rows"], "mode": 10, "lw_space": 30, "lw_hb": 20})}))["err"] != nil, "/fer_save: heartbeat below spacing refused")
+# keys: write-only route
+check(json.load(web(2, "/fer_lw_keys", {"j": json.dump({"deveui": "70B3D57ED00000FE", "joineui": "0000000000000000", "appkey": "XYZ"})}))["err"] != nil && !os.path.exists(KF), "bad AppKey refused, no key file")
+check(json.load(web(2, "/fer_lw_keys", {"j": json.dump({"deveui": "0000000000000000", "joineui": "0000000000000000", "appkey": FAKE})}))["err"] != nil, "DevEUI all zeros refused")
+check(json.load(web(2, "/fer_lw_keys", {"j": "{bad"}))["err"] == "bad json", "bad JSON refused")
+var kr = web(2, "/fer_lw_keys", {"j": json.dump({"deveui": "70b3d57e:d0:00:00:fe", "joineui": "0000000000000000", "appkey": string.tolower(FAKE)})})
+check(json.load(kr)["lw"]["keys"] == true && json.load(kr)["lw"]["deveui"] == "70B3D57ED00000FE", "keys saved (lower case, colons): keys yes, DevEUI shown")
+check(json.load(rd(KF))["AppKey"] == FAKE && json.load(rd(KF))["DevEUI"] == "70B3D57ED00000FE", "the node's key file holds them, upper case")
+check(size(T.lora) == 0, "keys alone send nothing")
+# set the accepted values, then switch on
+T.cmd("FerrarisAccept", 1, "059600")
+T.cmd("FerrarisAccept", 2, "02010")
+r = T.cmd("FerrarisSet", 1, '{"lw":true}')
+check(r["FerrarisSet"]["lw"] == true && json.load(rd(CF))["lw"] == true, "FerrarisSet lw on, saved in ferraris.json")
+F.lw.tick()
+check(F.lw.node != nil && T.lora[0] == "LoRaOption6 1" && T.lora[1] == "LoRaSend4" && string.find(T.lora[2], "LoRaConfig {") == 0, "node loaded: inverted RX, raw mode, one LoRaConfig: " + str(T.lora))
+check(T.lora_cfg["Frequency"] == 433.175 && T.lora_cfg["OutputPower"] == 2 && T.lora_cfg["SpreadingFactor"] == 9 && T.lora_cfg["Bandwidth"] == 125, "radio 433.175 MHz, 2 dBm, SF9, 125 kHz")
+check(F.lw.node.retry == false, "node: no own join retries")
+F.lw.tick()
+check(ups() == 1 && size(T.lora[-1]) == 10 + 46 && F.lw.node.joining != nil, "Join Request (23 bytes) sent")
+var N = F.lw.node
+for i : 1 .. 15 T.run(1) F.lw.every_second() end
+check(ups() == 1, "no second Join Request while waiting")
+var body = bytes("010203" + "130000" + "04030201" + "00" + "01")       # JoinNonce, NetID, DevAddr 0x01020304 (LE), DLSettings, RxDelay
+T.rules["lorawan_node"]("20" + (body + N.mic4(N.appkey, bytes("20") + body)).tohex(), "LoRaReceived", {"RSSI": -55, "SNR": 9.5})
+check(!N.joined(), "a Join Accept after the node gave up waiting is ignored")
+T.run(38) F.lw.every_second()
+check(ups() == 1, "no retry 55 s after the first request")
+for i : 1 .. 10 T.run(1) F.lw.every_second() end
+check(ups() == 2, "second Join Request after the 60 s back-off")
+T.rules["lorawan_node"]("20" + (body + N.mic4(N.appkey, bytes("20") + body)).tohex(), "LoRaReceived", {"RSSI": -55, "SNR": 9.5})
+check(N.joined() && F.lw.joins == 1 && N.st["devaddr"] == 0x01020304, "Join Accept -> joined, DevAddr 01020304")
+T.run(3) F.lw.tick()
+check(ups() == 3 && size(T.lora[-1]) == 10 + 54 && F.lw.last_kind == "start" && N.st["fcnt"] == 1, "start uplink at once: 27 bytes, FCnt 0")
+# decrypt it with the node's own functions (mock AES) and compare with the encoder
+def frm(c) var phy = bytes(string.split(c, " ")[1]) return [phy, N.crypt(bytes(N.st["appskey"]), N.st["devaddr"], phy.get(6, 2), 0, phy[9 .. size(phy) - 5])] end
+var u = frm(T.lora[-1])
+check(u[0][8] == 20 && u[1] == global.FerrarisLw.encode(F.accepted(), 100, T.utc, false, true, nil), "FPort 20, payload = the accepted values: " + u[1].tohex())
+check(u[1].tohex() == "1212" + "00E8D0000105" + "0007DA000105", "payload bytes: 059600 / 02010 accepted 1 min ago, start, both new: " + u[1].tohex())
+# 30 min of reads without a change: nothing
+var n0 = ups()
+for i : 1 .. 30 feed("059600", "02010") end
+check(ups() == n0, "30 reads (30 min) without a change: no uplink")
+# a change: event 0.5 s after the read that accepted it (spacing long passed)
+feed("059601", "02010") feed("059601", "02010")
+check(ups() == n0, "candidate pending: no uplink")
+var tl = T.ms
+F.job = {"rois": F.cfg["rois"], "rows": F.cfg["rows"], "thr": 0.6, "test": false}
+var res = [] var dg = "05960102010" for i : 0 .. size(dg) - 1 res.push([int(dg[i]), 1.0]) end
+F.res = res F.t0 = T.ms F.busy = true F.finish()
+check(F.plaus.regs[0]["a"] == 59601 && ups() == n0 && T.timers.contains("ferraris_lw"), "third read accepts 059601: uplink not yet (waits 0.5 s)")
+T.run(0.4)
+check(ups() == n0, "0.4 s after the read: still nothing")
+T.run(0.2)
+u = frm(T.lora[-1])
+check(ups() == n0 + 1 && F.lw.last_kind == "event" && u[1][1] == 0x0A && u[1][7] == 0x05 && u[1][13] == 0x01, "event uplink ~0.5 s after the read, row I new: " + u[1].tohex())
+var tev = T.ms
+T.run(60)
+# another change 3 min later: held by the 15 min spacing
+for i : 1 .. 3 feed("059602", "02010") end
+check(F.plaus.regs[0]["a"] == 59602 && ups() == n0 + 1, "second change 4 min after the event: held back")
+var tev2 = nil
+for i : 1 .. 15
+  feed("059602", "02010")
+  if ups() == n0 + 2 && tev2 == nil tev2 = T.ms end
+end
+check(tev2 != nil && tev2 - tev >= 15 * 60000 && tev2 - tev < 17 * 60000, "sent with the first read after 15 min: " + str((tev2 - tev) / 1000) + " s after the event")
+# heartbeat: no reads, ticks only
+var nh = ups()
+var thb = nil
+for i : 1 .. 65 T.run(60) F.lw.every_second() if ups() > nh && thb == nil thb = T.ms end end
+check(thb != nil && thb - tev2 >= 3600000 && thb - tev2 < 3660000 && F.lw.last_kind == "heartbeat", "heartbeat 60 min after the last uplink")
+check(frm(T.lora[-1])[1][1] == 0x02, "heartbeat flags: unit only")
+# guards: busy, radio outside the band
+F.lw.pol.last_up -= 3600000
+F.busy = true F.lw.tick() F.busy = false
+check(ups() == nh + 1, "heartbeat due but a read is running: held")
+T.lora_cfg["Frequency"] = 868.1
+F.lw.tick()
+check(ups() == nh + 1 && string.find(str(F.lw.err), "outside") >= 0, "radio at 868.1 MHz: refused (" + str(F.lw.err) + ")")
+T.lora_cfg["Frequency"] = 433.175 T.lora_cfg["OutputPower"] = 14
+F.lw.tick()
+check(ups() == nh + 1 && string.find(str(F.lw.err), "dBm") >= 0, "radio at 14 dBm: refused")
+T.lora_cfg["OutputPower"] = 2
+F.lw.tick()
+check(ups() == nh + 2 && F.lw.err == nil, "radio back at 2 dBm: sent")
+# a node state edited by hand to 20 dBm is refused by the node itself
+N.st["radio"] = {"OutputPower": 20}
+check(N.uplink(20, bytes("00")) == "radio refused" && N.tx(bytes("00")) == false, "node refuses 20 dBm from its state file")
+N.st.remove("radio")
+# FerrarisLwSend (duty cycle: not right after the last uplink)
+r = T.cmd("FerrarisLwSend", 1, "")
+check(r["FerrarisLwSend"] == "duty cycle" && ups() == nh + 2, "FerrarisLwSend right after an uplink: duty cycle")
+T.run(5)
+r = T.cmd("FerrarisLwSend", 1, "")
+check(ups() == nh + 3 && size(r["FerrarisLwSend"]) == 28, "FerrarisLwSend: one uplink now (hex payload in the answer)")
+# restart: session from the state file, no join
+var fc = N.st["fcnt"]
+check(json.load(rd(NF))["fcnt"] == fc, "FCnt saved with every uplink (" + str(fc) + ")")
+var nj = ups()
+T.drivers = []
+F = boot()
+T.run(25) F.lw.every_second() F.lw.every_second()
+check(F.lw.node != nil && F.lw.node.joined() && ups() == nj + 1 && F.lw.last_kind == "start" && F.lw.node.st["fcnt"] == fc + 1, "after a restart: session kept, no join, start uplink with FCnt " + str(fc))
+check(string.find(T.lora[-2], "LoRaConfig {") == 0, "a restart re-applies the radio (one LoRaConfig: the driver keeps the frequency with 1 decimal only)")
+N = F.lw.node
+# status: no secrets
+lst = json.load(web(1, "/fer_st"))["lw"]
+check(lst["joined"] && lst["devaddr"] == "01020304" && lst["fcnt"] == fc + 1 && lst["last_kind"] == "start" && lst["keys"] && lst["err"] == nil, "status: joined, DevAddr, FCnt, last uplink")
+# off: the node is unloaded, no radio command any more
+T.cmd("FerrarisSet", 1, '{"lw":false}')
+var nl = size(T.lora)
+for i : 1 .. 20 feed("059602", "02010") F.lw.every_second() end
+for i : 1 .. 70 T.run(60) F.lw.every_second() end
+check(F.lw.node == nil && size(T.lora) == nl && !T.rules.contains("lorawan_node"), "LoRaWAN off: node unloaded, no radio command in 90 min")
+# on but the plausibility check off: unavailable
+T.cmd("FerrarisSet", 1, '{"lw":true,"plaus":false}')
+T.run(30) F.lw.every_second()
+lst = json.load(web(1, "/fer_st"))["lw"]
+check(size(T.lora) == nl && lst["avail"] == false && string.find(str(lst["err"]), "plausibility") >= 0, "check off: LoRaWAN unavailable, nothing sent")
+T.cmd("FerrarisSet", 1, '{"plaus":true}')
+# new keys while joined: session forgotten, join again
+F.lw.every_second()
+check(F.lw.node != nil && F.lw.node.joined(), "check on again: node loaded with its session")
+web(2, "/fer_lw_keys", {"j": json.dump({"deveui": "70B3D57ED00000FD", "joineui": "0000000000000001", "appkey": "FFEEDDCCBBAA99887766554433221100"})})
+check(!F.lw.node.joined() && F.lw.deveui == "70B3D57ED00000FD", "new keys: session forgotten")
+nj = ups()
+F.lw.every_second()
+check(ups() == nj + 1 && F.lw.node.joining != nil, "new keys: Join Request at once")
+# the AppKey is never returned or logged
+seen.push(web(1, "/fer_cfg")) seen.push(web(1, "/fer_st")) seen.push(json.dump(T.cmd("FerrarisLw", 1, ""))) seen.push(json.dump(T.cmd("LwNode", 1, "")))
+webserver.BUTTON_MAIN = 0
+webserver.handlers["1/ferraris"]() var pg = webserver.take() seen.push(pg)
+check(string.find(pg, "id=flwa") >= 0 && string.find(pg, "/fer_lw_keys") >= 0, "page has the key form")
+seen.push(rd(CF)) seen.push(global._logs.concat("\n"))
+var all = seen.concat("\n")
+check(string.find(all, FAKE) < 0 && string.find(string.tolower(all), string.tolower(FAKE)) < 0 && string.find(all, "FFEEDDCCBBAA99887766554433221100") < 0,
+      "no route, command, page, config or log line contains an AppKey (" + str(size(all)) + " chars searched)")
+check(string.find(rd(CF), "appkey") < 0 && string.find(rd(CF), "AppKey") < 0 && string.find(rd(CF), "deveui") < 0, "ferraris.json has no key fields")
 print(format("%i checks, %i failed", global._n, global._fails))
 if global._fails == 0 print("all passed") end

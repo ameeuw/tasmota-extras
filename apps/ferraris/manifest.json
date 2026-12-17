@@ -1,6 +1,6 @@
 {
   "name": "Ferraris Reader",
-  "version": "0x01050000",
+  "version": "0x01060000",
   "description": "Reads the counter drums of a Ferraris electricity meter with the camera and a TFLite digit classifier",
   "author": "ameeuw",
   "min_tasmota": "0x0F050000",

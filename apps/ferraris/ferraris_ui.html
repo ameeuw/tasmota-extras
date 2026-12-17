@@ -75,8 +75,8 @@ html{scroll-padding-bottom:90px}
 .fnc{background:var(--fn);color:var(--fm);border-style:dotted}
 .fch{display:inline-block;padding:0 5px;font:600 12px/20px var(--mo);white-space:nowrap}
 #fmsg{margin:10px 0 0;font-size:13px;color:var(--fm);border-radius:8px}
-#fmsg.err,#fmsg.ok,#faccm.err,#faccm.ok,#flMsg,.fnt{margin:12px 0 0;padding:9px 12px;border-left:4px solid var(--fbi);border-radius:8px;background:var(--fn);font-size:14px;overflow-wrap:anywhere}
-#fmsg:empty,#flMsg:empty,#faccm:empty{display:none}
+#fmsg.err,#fmsg.ok,#faccm.err,#faccm.ok,#flwm.err,#flwm.ok,#flMsg,.fnt{margin:12px 0 0;padding:9px 12px;border-left:4px solid var(--fbi);border-radius:8px;background:var(--fn);font-size:14px;overflow-wrap:anywhere}
+#fmsg:empty,#flMsg:empty,#faccm:empty,#flwm:empty{display:none}
 #fer .err{border-color:var(--fe);background:var(--feb);color:var(--fe)}
 #fer .ok{border-color:var(--fok);background:var(--fokb);color:var(--fok)}
 #fer .err::before,#fer .ok::before{content:'!';float:left;width:18px;margin-right:8px;border-radius:9px;background:var(--fe);color:var(--feb);font-weight:700;font-size:13px;line-height:18px;text-align:center}
@@ -118,6 +118,7 @@ html{scroll-padding-bottom:90px}
 .acs{display:inline-block;padding:0 7px;font-size:12px;font-weight:700;line-height:20px}
 .acw{margin-top:4px;font-size:14px}
 .acx{margin-top:8px;padding:10px 12px;border-radius:8px;background:var(--fn)}
+.lws{display:grid;grid-template-columns:max-content 1fr;gap:2px 12px;margin-top:10px;font-size:14px}.lws dt{color:var(--fm)}.lws dd{margin:0;overflow-wrap:anywhere}
 .acx .bar{margin-top:8px}.acx small{margin-top:6px}.acx input{max-width:12em;font-family:var(--mo);letter-spacing:2px}
 @media(pointer:coarse){#fer button,#fer input,#fer select{min-height:44px}#fer input[type=checkbox]{width:24px;height:24px;min-height:0}}
 </style>
@@ -199,6 +200,10 @@ it is never sent to this device.</div>
 <label class="fk fw"><input type=checkbox id=freb><span>Correct a wrong accepted value automatically<small>If the readings keep disagreeing with the accepted value in the same way for the time and number of reads below, they replace it (marked "corrected").</small></span></label>
 <label class=ff>Correct after<span class=fu><input type=number id=frebh min=1 max=8760 step=1>hours</span></label>
 <label class=ff>and at least<span class=fu><input type=number id=frebn min=2 max=10000 step=1>reads</span></label>
+<div class=fsub>LoRaWAN uplink</div>
+<label class="fk fw"><input type=checkbox id=flw><span>Send the accepted reading by LoRaWAN<small>Off by default. Only accepted values are sent, never single reads, so this needs the plausibility check. Keys and status: card <i>LoRaWAN</i> below.</small></span></label>
+<label class=ff>Minimum spacing<span class=fu><input type=number id=flwsp min=1 max=1440 step=1>min</span><small>A changed accepted value is sent at most this often (1 to 1440).</small></label>
+<label class=ff>Heartbeat<span class=fu><input type=number id=flwhb min=5 max=1440 step=1>min</span><small>Without a change, the values are sent again after this time (5 to 1440, not below the spacing).</small></label>
 </div>
 <div id=fsc class=fnt hidden>The boxes were scaled to the new frame size. <button class=q id=fbSc>Keep the old pixel positions</button></div>
 </details>
@@ -216,6 +221,23 @@ it is never sent to this device.</div>
 <div id=faccl style='margin-top:10px'>-</div>
 <div class=bar><button class=q id=fbAcc>Refresh</button></div>
 <div id=fm6><div id=faccm role=status></div></div>
+</div>
+<div class=fc id=flwc>
+<h3 class=fh>LoRaWAN<span>optional</span></h3>
+<div class=fsm>Sends the accepted reading by LoRaWAN (433 MHz, OTAA). Switch it on under Settings, Advanced.</div>
+<dl id=flwst class=lws><dt>Status</dt><dd>-</dd></dl>
+<div class=bar><button class=q id=fbLw>Refresh</button></div>
+<details id=flwk><summary>Device keys</summary>
+<div class=fsm>From your network server (for a Tasmota LoRaWAN bridge: the same AppKey as its <code>LoRaWanAppKey&lt;n&gt;</code>).
+The keys are stored on this device in their own file, not in ferraris.json. This page never shows the AppKey again: to change the keys, enter all three. Saving new keys starts a new join.</div>
+<div class=fg>
+<label class=ff>DevEUI<input type=text id=flwd autocomplete=off spellcheck=false maxlength=23 placeholder="16 hex digits"></label>
+<label class=ff>JoinEUI (AppEUI)<input type=text id=flwj autocomplete=off spellcheck=false maxlength=23 placeholder="16 hex digits"></label>
+<label class="ff fw">AppKey<input type=password id=flwa autocomplete=off spellcheck=false maxlength=47 placeholder="32 hex digits"><small>Secret. Sent once to the device, never returned.</small></label>
+</div>
+<div class=bar><button id=fbLwK>Save keys</button></div>
+</details>
+<div id=fm7><div id=flwm role=status></div></div>
 </div>
 <div class=fc>
 <h3 class=fh>Last reading</h3>
@@ -266,6 +288,7 @@ one short sentence in "problems". Leave "problems" empty when there are none.
 (function(){
 var M={6:[320,240],8:[400,296],10:[640,480],11:[800,600]};
 var C=null,B=[],S=-1,FW=640,FH=480,N=['I','II'],dirty=false,busy=false,drag=null,seq=0,thr=0.6;
+var LD={lw:false,lw_space:15,lw_hb:60}; // LoRaWAN defaults (as on the device)
 var PD={plaus:true,unit_wh:100,max_kw:30,dir:'up',rebase:true,rebase_h:12,rebase_n:30,confirm:3,confirm_new:5}; // defaults (as on the device)
 var PR={kw:[],dir:[]},ACC=null,AUNIT=100,AQ=null; // per-row settings in the editor; accepted state; open question {k:'acc'|'rst',i}
 function $(i){return document.getElementById(i)}
@@ -298,7 +321,8 @@ function body(){
   thr:+$('fthr').value,auto:Math.max(0,Math.round(+$('fauto').value||0)),
   light:$('flight').value,light_ms:Math.max(0,Math.min(10000,Math.round(+$('flms').value||0))),
   plaus:$('fplaus').checked,unit_wh:unitWh(),max_kw:N.map(function(n,i){return num(PR.kw[i])}),dir:N.map(function(n,i){return PR.dir[i]||'up'}),
-  rebase:$('freb').checked,rebase_h:num($('frebh').value),rebase_n:num($('frebn').value),confirm:num($('fconf').value),confirm_new:num($('fconfn').value)};
+  rebase:$('freb').checked,rebase_h:num($('frebh').value),rebase_n:num($('frebn').value),confirm:num($('fconf').value),confirm_new:num($('fconfn').value),
+  lw:$('flw').checked,lw_space:num($('flwsp').value),lw_hb:num($('flwhb').value)};
 }
 function num(v){return v===''||v==null||isNaN(+v)?null:+v} // empty -> null: the device says what is wrong
 function unitWh(){return $('funit').value=='x'?num($('funitx').value):+$('funit').value}
@@ -313,6 +337,7 @@ function fromCfg(c){
  $('fauto').value=c.auto||0;$('fmode').value=c.mode;$('fframes').value=c.frames||1;$('fbgr').checked=!!c.bgr;
  $('flight').value=c.light||'read';$('flms').value=c.light_ms!=null?c.light_ms:2500;lightUi();
  plausFrom(c);
+ $('flw').checked=c.lw===true;$('flwsp').value=c.lw_space!=null?c.lw_space:LD.lw_space;$('flwhb').value=c.lw_hb!=null?c.lw_hb:LD.lw_hb;lwUi();
  $('fnames').value=N.join(',');
  var d=M[c.mode]||[640,480];FW=d[0];FH=d[1];
  S=B.length?0:-1;setDirty(false);scOff();llmEnd();render();
@@ -433,7 +458,7 @@ $('fnames').onchange=function(){
  var a=this.value.split(',').map(function(s){return s.trim()}).filter(function(s){return s});
  if(!a.length)a=['I'];N=a;B.forEach(function(b){if(b.r>=N.length)b.r=N.length-1});renorm();prRender();changed();render();
 };
-['fthr','fauto','fframes','fbgr','flight','flms','funit','funitx','fplaus','freb','frebh','frebn','fconf','fconfn'].forEach(function(i){$(i).addEventListener('change',function(){if(i=='fthr')thr=+this.value;if(i=='flight')lightUi();if(i=='funit'||i=='fplaus'||i=='freb')plausUi();setDirty(true)})});
+['fthr','fauto','fframes','fbgr','flight','flms','funit','funitx','fplaus','freb','frebh','frebn','fconf','fconfn','flw','flwsp','flwhb'].forEach(function(i){$(i).addEventListener('change',function(){if(i=='fthr')thr=+this.value;if(i=='flight')lightUi();if(i=='funit'||i=='fplaus'||i=='freb')plausUi();if(i=='fplaus'||i=='flw')lwUi();setDirty(true)})});
 $('fpr').addEventListener('change',function(e){var f=e.target.dataset.f,i=+e.target.dataset.i;if(!f)return;if(f=='kw')PR.kw[i]=e.target.value;else PR.dir[i]=e.target.value;setDirty(true)});
 // ---------------------------------------------------------------- plausibility settings
 function pv(c,k,i){var v=c[k];if(Array.isArray(v))v=v[i];return v==null?PD[k]:v} // value of c, else the default (old configs)
@@ -516,6 +541,38 @@ $('faccl').addEventListener('click',function(e){
 $('fbAcc').onclick=function(){ // the area is filled at page load, after test reads and after each action
  api('/fer_st').then(function(s){AQ=null;accShow(s.acc);if(!busy)showLast(s.last);amsg('')}).catch(function(e){amsg('Refresh failed: '+e.message,1)});
 };
+// ---------------------------------------------------------------- LoRaWAN
+var LW=null;
+function lwUi(){var p=$('fplaus').checked;$('flw').disabled=!p&&!$('flw').checked;$('flwsp').disabled=$('flwhb').disabled=!$('flw').checked}
+function lmsg7(t,e){var m=$('flwm');m.textContent=t||'';m.className=e==2?'ok':e?'err':''}
+function mins(s){return s==null?'':s<90?Math.round(s)+' s':Math.round(s/60)+' min'}
+function lwShow(l){
+ if(l!==undefined)LW=l;l=LW;var d=$('flwst');if(!l){d.innerHTML='<dt>Status</dt><dd>-</dd>';return}
+ var r=[];
+ function add(k,v){r.push('<dt>'+k+'</dt><dd>'+v+'</dd>')}
+ if(!l.avail)add('Status','<b>Not available</b>: the plausibility check is off (Settings, Advanced). Only accepted values are sent.');
+ else if(!l.on)add('Status','Off'+(l.keys?'':'. No keys set yet.'));
+ else add('Status',l.joined?'<span class="acs fok">joined</span>':l.joining?'<span class="acs flo">joining</span>':!l.keys?'<span class="acs flo">no keys</span>':'<span class="acs flo">not joined</span>');
+ add('Keys set',l.keys?'yes, DevEUI <b style="font-family:var(--mo)">'+esc(l.deveui)+'</b>':'no');
+ if(l.devaddr)add('Device address',esc(l.devaddr));
+ add('Last uplink',l.last_up?when(l.last_up)+' ('+esc(l.last_kind)+(l.last_size?', '+l.last_size+' bytes':'')+')':'none since the device started');
+ if(l.fcnt!=null)add('Frame counter',String(l.fcnt));
+ if(l.on&&l.joined&&l.next_s!=null)add('Next uplink','in about '+mins(l.next_s)+' at the latest, after a read');
+ if(l.on&&!l.joined&&l.keys&&l.next_s)add('Next join','in about '+mins(l.next_s));
+ if(l.tx!=null)add('Sent since start',l.tx+' frames, '+(l.airtime_ms/1000).toFixed(1)+' s on air');
+ if(l.rssi!=null)add('Last downlink','RSSI '+l.rssi+' dBm, SNR '+l.snr+' dB');
+ add('Last error',l.err?'<span style="color:var(--fe)">'+esc(l.err)+'</span>':'none');
+ d.innerHTML=r.join('');
+}
+$('fbLw').onclick=function(){api('/fer_st').then(function(s){lwShow(s.lw);lmsg7('')}).catch(function(e){lmsg7('Refresh failed: '+e.message,1)})};
+$('fbLwK').onclick=function(){
+ var k={deveui:$('flwd').value.trim(),joineui:$('flwj').value.trim(),appkey:$('flwa').value.trim()},h=/^[0-9A-Fa-f :]+$/;
+ if(!h.test(k.deveui)||!h.test(k.joineui)||!h.test(k.appkey)){lmsg7('Enter all three keys as hex digits (0-9, A-F).',1);return}
+ $('fbLwK').disabled=true;
+ api('/fer_lw_keys',k).then(function(r){if(r.err)throw new Error(r.err);
+  $('flwd').value=$('flwj').value=$('flwa').value='';lwShow(r.lw);lmsg7('Keys saved on the device'+(r.lw&&r.lw.on?'; it joins the network now.':'. Switch LoRaWAN on under Settings, Advanced, and save.'),2)})
+ .catch(function(e){lmsg7('Keys not saved: '+e.message,1)}).then(function(){k=null;$('fbLwK').disabled=false});
+};
 window.addEventListener('resize',render);
 // ---------------------------------------------------------------- test read
 function showLast(l){
@@ -576,7 +633,7 @@ $('fbTest').onclick=function(){
  thr=b.thr;busy=true;$('fbTest').disabled=true;msg('starting test read...',0,'fm3');
  runTest(b,function(t){$('fres').textContent=t}).then(function(s){
   msg('test read done, heap '+Math.round(s.heap/1024)+' KB',0,'fm3');
-  showTest(s.test,objs,{seq:s.seq,rows:b.rows});showLast(s.last);if(!AQ)accShow(s.acc);
+  showTest(s.test,objs,{seq:s.seq,rows:b.rows});showLast(s.last);if(!AQ)accShow(s.acc);lwShow(s.lw);
  }).catch(function(e){msg('test read failed: '+e.message,1,'fm3');$('fres').textContent=''})
  .then(function(){busy=false;$('fbTest').disabled=false});
 };
@@ -914,6 +971,6 @@ Object.keys(PROV).forEach(function(k){var o=document.createElement('option');o.v
 $('flProv').onchange();
 // ---------------------------------------------------------------- start
 api('/fer_cfg').then(function(r){fromCfg(r.cfg);snap()}).catch(function(e){msg('config: '+e.message,1,'fm1')});
-api('/fer_st').then(function(s){seq=s.seq;showLast(s.last);accShow(s.acc);if(s.busy)msg('a read is running',0,'fm3')}).catch(function(){});
+api('/fer_st').then(function(s){seq=s.seq;showLast(s.last);accShow(s.acc);lwShow(s.lw);if(s.busy)msg('a read is running',0,'fm3')}).catch(function(){});
 })();
 </script>

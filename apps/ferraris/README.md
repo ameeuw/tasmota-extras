@@ -17,6 +17,9 @@ commands), and it does not run on firmware built with the Berry `cam` module.
 | `autoexec.be` | yes | entry point; loads `ferraris.be` from the archive (or from `/` when installed as loose files) |
 | `ferraris.be` | yes | the app: camera, crops, TFL inference, commands, MQTT result |
 | `ferraris_plaus.be` | yes | plausibility check of the readings (pure Berry, no Tasmota calls), see [Accepted reading](#accepted-reading-plausibility-check) |
+| `ferraris_lw.be` | yes | optional [LoRaWAN uplink](#lorawan-uplink) of the accepted readings: payload encoder and send policy (pure Berry) and the device glue |
+| `lorawan_node.be` | yes | LoRaWAN 1.0.x OTAA class A node on Tasmota's raw LoRa driver, from `ameeuw/ulp2berry` (see [below](#the-node)); loaded only while LoRaWAN is on |
+| `bridge/LwDecoFerraris.be` | no | decoder for a Tasmota LoRaWAN bridge (goes on the bridge, not on the reader) |
 | `ferraris_ui.be` | yes | web UI driver and routes (`/ferraris`, `/fer_*`) |
 | `ferraris_ui.html` | yes | the page (inline CSS/JS, no CDN; includes the LLM auto-configuration and its prompt), streamed from the archive in 1 KB chunks |
 | `ferraris_default.json` | yes | bundled default config; **the ROIs are for one specific meter/camera mounting** and only an example |
@@ -96,6 +99,8 @@ model buffer, so restart the device instead. For the same reason, use `Restart 1
 | UI page | `ferraris_ui.html` inside the archive (loose: `/ferraris_ui.html`) |
 | `FerrarisSnap` output | `/ferraris_snap.jpg`, `/ferraris_crops.rgb` |
 | accepted values (plausibility check) | `/ferraris_state.json` (FS root), only while a value is accepted |
+| LoRaWAN keys (DevEUI, JoinEUI, AppKey) | `/lorawan_keys.json` (FS root), written by the page's key form; never in `ferraris.json` |
+| LoRaWAN session (DevNonce, DevAddr, session keys, frame counter) | `/lorawan_state.json` (FS root), written by the node |
 
 To start over with the bundled defaults, delete `/ferraris.json` and restart.
 
@@ -112,6 +117,9 @@ To start over with the bundled defaults, delete `/ferraris.json` and restart.
 | `FerrarisState` | accepted reading per row, see [Accepted reading](#accepted-reading-plausibility-check) |
 | `FerrarisAccept<n> [digits]` | accept a value for row n (1 = first row) by hand, e.g. `FerrarisAccept1 059506`; without digits the last read of that row (refused if a digit was uncertain) |
 | `FerrarisReset<n>` | forget the accepted value of row n; `FerrarisReset0` = all rows (note: `FerrarisReset` without a number is row 1) |
+| `FerrarisLw` | [LoRaWAN](#lorawan-uplink) status (no keys) |
+| `FerrarisLwSend` | one LoRaWAN uplink of the accepted values now (the spacing does not apply; the duty cycle and a running read still hold it back) |
+| `LwNode`, `LwJoin`, `LwRadio`, `LwSelfTest` | the node's own commands while LoRaWAN is on, see [The node](#the-node) |
 
 In the result:
 - `accepted` (only while the plausibility check is on): the accepted reading per row, see below;
@@ -158,6 +166,11 @@ browser and loads nothing from outside the device.
    changes). While there are unsaved changes, Save and Revert stay in view at the bottom of the window
    (not while a proposal from the automatic setup waits for its check).
 
+**LoRaWAN** (optional) shows the status of the [LoRaWAN uplink](#lorawan-uplink) (keys set yes/no and
+the DevEUI, joined, last uplink, frame counter, next uplink, last error) and, under *Device keys*, a form
+for the keys that are written to the device and never shown again. The on/off switch, spacing and heartbeat
+are under Settings, *Advanced*.
+
 **Accepted reading** shows per register the accepted value in kWh, since when it holds and how it was
 accepted, the last read, and in plain words why the latest read was held back or rejected. **Accept
 current reading** opens a field with the last read filled in: compare it with the meter, correct it, and
@@ -167,7 +180,8 @@ reads it again.
 
 Routes: `GET /ferraris`, `GET /fer_cfg[?reload=1]`, `GET /fer_snap?mode=N`, `POST /fer_test j=<json>`,
 `GET /fer_st`, `GET /fer_crops.bmp`, `POST /fer_save j=<json>`, `POST /fer_acc j={"row":0,"value":"059506"}`,
-`POST /fer_reset j={"row":0}` (`-1` = all rows). With light mode `read`, `/fer_snap`
+`POST /fer_reset j={"row":0}` (`-1` = all rows),
+`POST /fer_lw_keys j={"deveui":"..","joineui":"..","appkey":".."}` (write-only). With light mode `read`, `/fer_snap`
 first answers `202 {"wait":ms}` (light on, exposure settling); the page asks again after that time.
 
 ## Light
@@ -329,6 +343,140 @@ Test hook (off by default, for testing on a device only): after `Br ferraris.tes
 `FerrarisInject {"raw":["059506","02003?"]}` feeds a made-up read into the check as if it came from the
 camera (not published, the last reading is not changed). It is off again after a restart.
 
+## LoRaWAN uplink
+
+Optional, off by default. The reader sends its **accepted** readings (never single reads) as LoRaWAN
+uplinks, for example to a [Tasmota LoRaWAN bridge](#on-a-tasmota-lorawan-bridge). It needs the
+plausibility check: with the check off there are no accepted values, LoRaWAN sends nothing, and the page
+says so.
+
+**Firmware:** a build with the LoRa driver (`USE_SPI_LORA` and a radio driver, e.g. `USE_LORA_SX127X`),
+the option to receive with inverted IQ (`LoRaOption6`, fork branch `feat/lora-rx-invert-iq`) and Berry
+`crypto.AES_CBC` (`USE_BERRY_CRYPTO_AES_CBC`), with the LoRa pins set. Without them the app works as
+before; only LoRaWAN cannot be switched on usefully (the status shows the error).
+
+**Radio:** EU 433 MHz SRD band only. The node sets 433.175 MHz, SF9, 125 kHz, 2 dBm (`LoRaConfig`,
+`LoRaOption6 1` = receive with inverted IQ, `LoRaSend4` = raw received frames). The app refuses to
+transmit when the radio is outside 433.05-434.79 MHz or above 10 dBm (checked with `LoRaConfig` before
+every frame, and by the node itself). Frequency and power are not settings of the page; `LwRadio` can
+change them within those limits.
+
+### Turning it on
+
+1. On the network server, register the device: DevEUI, JoinEUI and AppKey (OTAA, LoRaWAN 1.0.x).
+   For a Tasmota bridge see [below](#on-a-tasmota-lorawan-bridge).
+2. In the page, card **LoRaWAN**, *Device keys*: enter the three keys and press **Save keys**. They are
+   written to `/lorawan_keys.json` on the device. No route, command, log line, page or config export
+   returns them; afterwards the page shows only "keys set: yes" and the DevEUI. There is deliberately no
+   console command for the keys (console commands are logged). Note: like every file on the device,
+   the key file can still be downloaded with Tasmota's own file manager (*Manage File system*); set a
+   `WebPassword`.
+3. Settings, *Advanced*, **Send the accepted reading by LoRaWAN**, then **Save**. About 20 s later the node
+   joins; the card shows joined / last uplink / frame counter / last error.
+
+Turning it off stops the node; the radio stays in receive and sends nothing more. `LoRaOption6` stays on
+(nothing else on the reader uses the radio).
+
+### When it sends
+
+| uplink | when |
+|---|---|
+| start | once after the app started or the node (re)joined, at once |
+| event | an accepted value (or its corrected flag) changed, but not sooner than `lw_space` (15) minutes after the previous uplink |
+| heartbeat | no uplink for `lw_hb` (60) minutes |
+
+Every frame waits until no read and no picture is running, and goes out about 0.5 s after a read has
+finished. Join requests back off 1, 2, 5, 10, 30 minutes, then once an hour. The node also keeps a
+10 % duty-cycle gap after every frame. A 27-byte uplink (2 registers) is 226 ms on air at SF9/125 kHz,
+so the defaults use at most 0.025 % of the time (event every 15 min) and the shortest allowed spacing
+(1 min) 0.38 %. When the node is loaded (boot with LoRaWAN on, switching it on) its `LoRaConfig` sends one
+empty frame (103 ms) with the new settings to restart the receiver; Tasmota keeps the frequency with one
+decimal only (433.175 is stored as 433.2), so the node sets it again after every boot.
+
+Settings (`ferraris.json`, page: Settings, *Advanced*, also `FerrarisSet`):
+
+| key | default | meaning |
+|---|---|---|
+| `lw` | `false` | LoRaWAN uplink on/off |
+| `lw_space` | `15` | minimum minutes between uplinks for a changed value (1-1440) |
+| `lw_hb` | `60` | heartbeat: minutes without an uplink before the values are sent again (5-1440, not below `lw_space`) |
+
+### Payload (FPort 20)
+
+`2 + 6 x n` bytes, big endian, n = number of registers (rows):
+
+| byte | content |
+|---|---|
+| 0 | `version << 4 \| n` (version 1, n 1-15) |
+| 1 | bits 0-2 `e`: Wh per count = 10^e (0-6; 7 = the unit is not a power of ten, counts only); bit 3 event (an accepted value changed since the last uplink); bit 4 start (first uplink since the app started or the node joined) |
+| per register | 3 bytes accepted count (the digits as a number), 2 bytes minutes since the value was last confirmed (saturates at 65534; 65535 = unknown or no value), 1 status byte: bit 0 accepted value present, bit 1 corrected (automatic re-base), bit 2 new (differs from the last uplink; in a start uplink every present value), bit 3 count above 16777215 (sent modulo 2^24) |
+
+Worked example, `unit_wh` 100 (0.1 kWh per count, e = 2), register I without an accepted value, register II
+accepted `020036` and last confirmed 7.5 minutes ago, heartbeat:
+
+```
+12 02  000000 FFFF 00  004E44 0007 01
+ |  |  \--- I: none --/  \--- II -----/
+ |  e = 2, no event/start flag
+ version 1, 2 registers
+```
+
+Register II: count 0x004E44 = 20036, x 10^2 Wh = 2003.6 kWh, age 7 min, status accepted. 14 bytes payload,
+27 bytes on air.
+
+### On a Tasmota LoRaWAN bridge
+
+The bridge must run on the same channel (EU433: `LoRaConfig {"Region":3,"Frequency":433.175,"Bandwidth":125,"SpreadingFactor":9,...}`)
+with `LoRaWanBridge 1`. For node slot `<n>`:
+
+1. Upload `bridge/LwDecoFerraris.be` and Tasmota's `LwDecode.be` (`tasmota/berry/lorawan/decoders/`) to the
+   bridge's file system; `autoexec.be` contains `load("LwDecode.be")`.
+2. `LoRaWanAppKey<n> <AppKey>`, `LoRaWanName<n> ferraris`, `LoRaWanDecoder<n> LwDecoFerraris.be`.
+   The bridge answers `LoRaWanAppKey<n>` with the key and logs that answer at level 2. Tasmota's log buffer
+   keeps a line when *any* log setting is that high (`WebLog`, `MqttLog`, `SysLog`, `FileLog`, and the stored
+   `SerialLog` level even while serial logging is inactive), so `WebLog 1` alone does not keep it out: send it
+   over HTTP only, then push it out of the buffer (e.g. a few dozen `Status 1`) and check the web log.
+   The bridge identifies the node by the AppKey (Join Request MIC); DevEUI/JoinEUI need no setting there.
+3. Each uplink appears as `{"LwDecoded":{"ferraris":{"Device":"Ferraris reader","Version":1,"Event":false,
+   "Start":false,"WhPerCount":100,"Registers":[{"Register":1,"Accepted":false,"New":false},
+   {"Register":2,"Accepted":true,"Count":20036,"Wh":2003600,"kWh":"2003.6","AgeMin":7,"Corrected":false,"New":false}],
+   "Node":<n>,"RSSI":-50}}}` (MQTT `tele/<topic>/SENSOR`, and in the bridge's log), and the bridge's main page
+   shows the last values. `kWh` is text with the decimals of the unit (exact), `Wh` an integer.
+   The decoder turns off the bridge's duplicate-payload filter (`hashCheck`) so that a heartbeat with the same
+   bytes as the previous uplink is not dropped.
+
+For other network servers: the format above; the TTN decoder would be a few lines of JavaScript (not included).
+
+### The node
+
+`lorawan_node.be` is the OTAA class A node of `ameeuw/ulp2berry` (`examples/lp_uart_sml/lora/lorawan_node.be`
+@347b868), copied with three changes: it refuses to configure or transmit outside 433.05-434.79 MHz or above
+10 dBm (before, only its `LwRadio` command checked that), `retry = false` turns off its own Join Request
+retries (the app times joins), and its `LwUplink` command is gone (the app sends only accepted values).
+It stays in continuous receive with inverted IQ, so it needs no receive-window timing: the bridge's Join
+Accept arrives as a `LoRaReceived` event. Unconfirmed uplinks only; other downlinks are counted and ignored.
+
+- **Session across restarts:** DevNonce, DevAddr, session keys and the frame counter are in
+  `/lorawan_state.json`; after a restart the node continues without a new join.
+- **Flash writes:** the node writes `/lorawan_state.json` (about 250 bytes) before every Join Request (a
+  DevNonce is never reused), after a join, and after **every uplink** (the frame counter must never repeat,
+  even after a power cut). At the default policy that is 24-96 small writes a day (one per uplink); LittleFS
+  spreads them over the free blocks, so this is far from the flash's erase limit. Nothing is written per read.
+  No Tasmota settings save happens per uplink.
+- **Commands** (while LoRaWAN is on): `LwNode` (status; session keys only as sha256 prefixes), `LwJoin`
+  (forget the session and join again), `LwRadio [{"OutputPower":5}]` (radio overrides within the limits,
+  saved in the state file), `LwSelfTest` (AES-CMAC and LoRaWAN MIC/encryption test vectors).
+
+### Host tests
+
+`test/berry/test_lw.be`: golden payload bytes (n = 1 and 2, start/event flags, nothing accepted, age and count
+saturation, units), the bridge decoder on the same bytes, the policy (join back-off, spacing, heartbeat, deferral
+while a read runs and for 0.5 s after it, 3 h simulations). `test/berry/test_glue.be` (end): the app with
+`lorawan_node.be` loaded, radio and AES mocked: no radio command at all while off, the write-only key route,
+radio settings before the first frame, join, uplink bytes, event/heartbeat timing, refusal outside the band or
+above 10 dBm, session kept across a restart, and a search of every route, command, page, config and log line
+for the AppKey.
+
 ## Auto-configuration with an LLM
 
 Drawing the boxes by hand is the slow part of setting up a new meter or a moved camera. The
@@ -466,6 +614,7 @@ request, a truncated or malformed answer.
 | `light_ms` | wait after the light goes on before the picture, ms (0-10000, default 2500) |
 | `model` | optional model file name |
 | `plaus`, `unit_wh`, `max_kw`, `dir`, `confirm`, `confirm_new`, `rebase`, `rebase_h`, `rebase_n` | the [plausibility check](#settings-ferrarisjson) |
+| `lw`, `lw_space`, `lw_hb` | the [LoRaWAN uplink](#lorawan-uplink): on/off (default off), minimum spacing and heartbeat in minutes |
 
 Any key that is missing takes its built-in default.
 
