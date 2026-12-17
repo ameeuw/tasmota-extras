@@ -138,6 +138,8 @@ check(l["accepted"][0]["state"] == "ok", "after restart the same value confirms 
 # reset
 r = T.cmd("FerrarisReset", 2, "")
 check(r["FerrarisReset"][1]["value"] == nil && r["FerrarisReset"][0]["value"] == want, "FerrarisReset2")
+r = T.cmd("FerrarisAccept", 2, "")
+check(r["FerrarisAccept"].find("value") == 20036 && r["FerrarisAccept"]["how"] == "manual", "after a reset FerrarisAccept2 still takes the last read")
 r = T.cmd("FerrarisReset", 0, "")
 check(!os.path.exists(SF), "FerrarisReset0: all rows, file removed")
 # web: settings validation and save

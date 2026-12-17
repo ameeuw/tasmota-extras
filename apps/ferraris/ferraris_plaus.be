@@ -165,12 +165,19 @@ class FerrarisPlaus
     end
   end
 
+  # forget the accepted value(s); the last read stays known (Accept current reading after a reset)
   def reset(i)
+    var old = self.regs.copy()
     if i == nil
       self.regs = []
       for j : 0 .. size(self.set["dir"]) - 1 self.regs.push(self.new_reg()) end
     else
       self.regs[i] = self.new_reg()
+    end
+    if size(old) == size(self.regs)
+      for j : 0 .. size(old) - 1
+        if i == nil || i == j self.regs[j]["raw"] = old[j]["raw"] self.regs[j]["seen"] = old[j]["seen"] end
+      end
     end
     self.seq += 1
     self.mark(true)

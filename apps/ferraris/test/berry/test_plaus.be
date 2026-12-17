@@ -259,6 +259,9 @@ p.regs[0]["a"] = 1 p.regs[0]["t"] = T0 p.regs[1]["a"] = 2 p.regs[1]["t"] = T0
 p.saved(0)
 p.reset(1)
 check(p.regs[0]["a"] == 1 && p.regs[1]["a"] == nil && p.urgent && !p.empty(), "reset one row")
+p.regs[1]["raw"] = "020036"
+p.reset(1)
+check(p.regs[1]["raw"] == "020036", "reset keeps the last read (for Accept current reading)")
 p.reset(nil)
 check(p.empty(), "reset all")
 p = P(sett(nil, 2))
