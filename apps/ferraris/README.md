@@ -121,19 +121,29 @@ To check the ROIs offline: `FerrarisSnap`, download the two files via `/ufsd?dow
 
 ## Web UI (`/ferraris`)
 
-- **Take picture**: a fresh JPEG at the selected frame size (not stored).
-- **ROI editor** on the picture:
-  - drag to move, use the yellow corner to resize, arrow keys move by 1 px (Shift: resize), Delete removes;
-  - Add, Delete and "Order by x";
-  - a table with the row (register), order and x/y/w/h of each box;
-  - an optional lock to the 20:32 aspect ratio.
-- **Test read**: runs the model with the boxes and settings on the page, without saving them. It shows
-  the assembled reading, and per digit the 20x32 crop the model saw, the value and the confidence
-  (green >= threshold, orange below it, red = not a digit). Test reads do not touch `FerrarisLast`,
-  the last-good values or MQTT.
-- **Settings**: confidence threshold, auto-read interval, frame size, frames to average, BGR, row names.
-- **Save** writes `/ferraris.json`. **Revert** re-reads it.
-- **Auto-configuration (LLM)**: lets a vision model find the digit boxes, see [below](#auto-configuration-with-an-llm).
+The page follows the order of the task in five numbered sections. On a wide screen the picture stays
+in view on the left; on a phone the sections are stacked. It follows the light or dark setting of the
+browser and loads nothing from outside the device.
+
+1. **Picture and digit boxes**: **Take picture** fetches a fresh JPEG at the selected frame size (not
+   stored). The ROI editor works on the picture:
+   - drag a box to move it, use the yellow corner to resize it, arrow keys move by 1 px (Shift: resize),
+     Delete removes it;
+   - **Add box** and **Delete box**;
+   - under *Exact positions and sizes*: a table with the row (register), order and x/y/w/h of each box,
+     **Sort left to right**, and the lock to the 20:32 shape.
+2. **Find the digits automatically** (optional): lets a vision model find the digit boxes, see
+   [below](#auto-configuration-with-an-llm).
+3. **Test read**: runs the model with the boxes and settings on the page, without saving them. It shows
+   the assembled reading, and per digit the 20x32 crop the model saw, the value and the confidence
+   (green: >= threshold; orange with `?`: below it; red `N` with a cross: not a digit). Test reads do
+   not touch `FerrarisLast`, the last-good values or MQTT.
+4. **Settings**: the auto-read interval; under *Advanced* the confidence threshold, row names, frame
+   size, frames to average and BGR. Changing the frame size scales the boxes with the picture; a
+   button next to the message keeps the old pixel positions instead.
+5. **Save** writes `/ferraris.json`. **Revert** re-reads it (and asks first if there are unsaved
+   changes). While there are unsaved changes, Save and Revert stay in view at the bottom of the window
+   (not while a proposal from the automatic setup waits for its check).
 
 Routes: `GET /ferraris`, `GET /fer_cfg[?reload=1]`, `GET /fer_snap?mode=N`, `POST /fer_test j=<json>`,
 `GET /fer_st`, `GET /fer_crops.bmp`, `POST /fer_save j=<json>`.
@@ -141,7 +151,7 @@ Routes: `GET /ferraris`, `GET /fer_cfg[?reload=1]`, `GET /fer_snap?mode=N`, `POS
 ## Auto-configuration with an LLM
 
 Drawing the boxes by hand is the slow part of setting up a new meter or a moved camera. The
-**Auto-configuration (LLM)** block of the page does it with a vision model:
+section **Find the digits automatically** of the page does it with a vision model:
 
 1. Choose the provider, check the model name, and enter an API key for that provider.
 2. Optionally enter the digits per row (top to bottom, decimal places included, e.g. `6,6`). If the
@@ -192,7 +202,7 @@ The check costs no second request to the provider and does not change the propos
   readings and whatever else the camera sees. Check the provider's data retention terms first.
 - The request goes from **your browser** straight to the provider. The device is not involved: it
   needs no internet access, and the API key is never sent to it or stored on it.
-- The key is kept in the page's memory only. With **remember in this browser** (off by default) it is
+- The key is kept in the page's memory only. With **Remember the key in this browser** (off by default) it is
   stored in this browser's local storage for the device's address; unticking the box removes it.
   The device page is plain HTTP, so use that option only on a network and computer you trust.
 - A key typed into a web page can be read by that page. Use a key with a low spend limit, or delete it
