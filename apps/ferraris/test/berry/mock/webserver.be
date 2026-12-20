@@ -5,6 +5,7 @@ webserver.handlers = {}
 webserver.HTTP_GET = 1
 webserver.HTTP_POST = 2
 webserver.BUTTON_CONFIGURATION = 1
+webserver.BUTTON_MAIN = 0
 webserver.content_send = def (s) webserver.buf.push(s) end
 webserver.content_start = def (t) webserver.buf.push(f"<!DOCTYPE html><html><head><meta charset=utf-8><title>{t}</title>") end
 webserver.content_send_style = def () webserver.buf.push("<!--STYLE--></head><body><div style='text-align:left;display:inline-block;min-width:340px'>") end

@@ -20,6 +20,9 @@
 #                             rebase, rebase_h, rebase_n, confirm, confirm_new)
 #   POST /fer_acc   j=<json>  {"row":0,"value":"059505"}: accept a value by hand -> {"acc":[..]} or {"err"}
 #   POST /fer_reset j=<json>  {"row":0} (or -1 = all rows): forget the accepted value -> {"acc":[..]}
+#   /fer_save also takes lw, lw_space, lw_hb (LoRaWAN on/off, minutes); /fer_cfg has "lwset" (effective
+#   values), /fer_st has "lw" (status: LoRaWAN app installed/too old, its on/off, joined, last uplink,
+#   frame counter, error). Keys and session belong to the LoRaWAN app (lorawan.tapp, page /lorawan).
 
 import webserver
 import json
@@ -90,7 +93,9 @@ class FerrarisUI
     import global
     # pset: effective plausibility settings (defaults for keys an older ferraris.json does not have)
     var ps = global.FerrarisPlaus.settings(c, size(c["rows"]))
-    return json.dump({"cfg": c, "src": self.f.cfg_src, "auto_s": self.f.auto_s, "busy": self.f.busy, "pset": ps})
+    # lwset: effective LoRaWAN settings (the keys are never part of the config)
+    return json.dump({"cfg": c, "src": self.f.cfg_src, "auto_s": self.f.auto_s, "busy": self.f.busy, "pset": ps,
+                      "lwset": global.FerrarisLw.settings(c)})
   end
 
   def h_cfg()
@@ -182,6 +187,12 @@ class FerrarisUI
       return nil
     end
     for k : pv[0].keys() o[k] = pv[0][k] end
+    var lv = global.FerrarisLw.validate(p, global.FerrarisLw.settings(self.f.cfg))
+    if lv[1] != nil
+      self.send_json(json.dump({"err": lv[1]}))
+      return nil
+    end
+    for k : lv[0].keys() o[k] = lv[0][k] end
     return o
   end
 
@@ -207,7 +218,7 @@ class FerrarisUI
     var st = {"busy": f.busy, "test_run": f.job != nil && f.job["test"], "i": f.idx, "n": n,
               "el": f.busy ? tasmota.millis() - f.t0 : 0, "seq": f.test_seq, "err": f.err,
               "heap": tasmota.get_free_heap(), "auto_s": f.auto_s, "test": f.test, "last": f.last,
-              "acc": f.plaus_status(), "st_writes": f.st_writes}
+              "acc": f.plaus_status(), "st_writes": f.st_writes, "lw": f.lw.status()}
     self.send_json(json.dump(st))
   end
 

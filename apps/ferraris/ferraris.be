@@ -32,6 +32,9 @@
 #           (camera auto exposure must settle; default 2500)
 #   plaus, unit_wh, max_kw, dir, rebase, rebase_h, rebase_n, confirm, confirm_new
 #         = plausibility check of the readings (ferraris_plaus.be, README "Accepted reading")
+#   lw, lw_space, lw_hb = LoRaWAN uplink of the accepted values (ferraris_lw.be, README "LoRaWAN uplink"):
+#         on/off (default off), minimum spacing and heartbeat in minutes. Sent through the LoRaWAN app
+#         (lorawan.tapp, global.lorawan), which owns the radio, keys and session; the keys are NOT here.
 #
 # Commands:
 #   FerrarisRead            capture + classify all ROIs (async; result in log, published
@@ -48,6 +51,9 @@
 #   FerrarisState           accepted reading per row (plausibility check)
 #   FerrarisAccept<n> [v]   accept value v for row n (default: the last read of that row)
 #   FerrarisReset<n>        forget the accepted value of row n (0 = all rows)
+#   FerrarisLw              LoRaWAN status (no keys; LoRaWAN app installed/too old, joined, last uplink)
+#   FerrarisLwSend          one LoRaWAN uplink of the accepted values now, handed to the LoRaWAN app
+#                           (the spacing does not apply; its duty cycle and running reads still hold it back)
 #
 # Web UI: ferraris_ui.be (loaded at the end of this file) serves /ferraris.
 
@@ -85,6 +91,7 @@ class Ferraris
   var plaus, plaus_rows   # FerrarisPlaus instance (nil = check off); rows it was set up for
   var st_writes           # writes of STATE_FILE since boot
   var test_hook           # TEST ONLY: FerrarisInject works only after `Br ferraris.test_hook=true` (off at boot)
+  var lw                  # FerrarisLwApp: LoRaWAN uplink of the accepted values (ferraris_lw.be)
 
   def init(wd)
     self.wd = (wd != nil) ? wd : ""
@@ -114,6 +121,8 @@ class Ferraris
     tasmota.add_cmd("FerrarisReset", def (cmd, idx, payload) self.cmd_reset(idx) end)
     tasmota.add_cmd("FerrarisInject", def (cmd, idx, payload) self.cmd_inject(payload) end)
     tasmota.add_driver(self)      # save_before_restart
+    import global
+    self.lw = global.FerrarisLwApp(self)
     # TFL is loaded once, early and quietly: the interpreter (AllocateTensors) is built in its task
     # long before the first input, and the PSRAM arena is allocated before the camera buffers.
     # No inference runs at boot, so a TFL problem cannot cause a boot loop.
@@ -268,6 +277,7 @@ class Ferraris
   def light_hold(tag)
     if self.light_mode() != "read" return 0 end
     self.holds[tag] = true
+    if self.lw != nil self.lw.busy_changed() end   # no LoRaWAN frame during a picture
     if self.lit_t == nil
       self.light_power(true)
       self.lit_t = tasmota.millis()
@@ -284,6 +294,7 @@ class Ferraris
   def light_release(tag)
     if self.holds.contains(tag) self.holds.remove(tag) end
     if size(self.holds) == 0 && self.lit_t != nil self.light_off() end
+    if self.lw != nil self.lw.busy_changed() end
   end
 
   # release tag after ms (timer per tag; a later call replaces it)
@@ -513,6 +524,7 @@ class Ferraris
     self.busy = false
     self.crops = nil
     self.job = nil
+    if self.lw != nil self.lw.read_done() end
   end
 
   # build the result map. Uncertain = "not a digit" or confidence < thr.
@@ -583,6 +595,7 @@ class Ferraris
       tasmota.publish_result(js, "FERRARIS")
       self.plaus_persist()
     end
+    if self.lw != nil self.lw.read_done() end      # a LoRaWAN uplink may follow 0.5 s later
   end
 
   # start an async read. opt (optional, for test reads from the web UI) may override
@@ -603,6 +616,7 @@ class Ferraris
       return false
     end
     self.busy = true
+    if self.lw != nil self.lw.busy_changed() end   # hold the LoRaWAN radio during the read
     self.err = nil
     self.job = j
     self.t0 = tasmota.millis()
@@ -631,6 +645,7 @@ class Ferraris
       if !j["test"] self.plaus_fail() end
       self.busy = false
       self.job = nil
+      if self.lw != nil self.lw.read_done() end
       return false
     end
     self.crops = crops
@@ -749,6 +764,7 @@ class Ferraris
       import global
       var rows = p.find("rows", self.cfg["rows"])
       var pv = global.FerrarisPlaus.validate(p, isinstance(rows, list) ? size(rows) : 0)
+      if pv[1] == nil pv = global.FerrarisLw.validate(p, global.FerrarisLw.settings(self.cfg)) end
       if pv[1] != nil return tasmota.resp_cmnd(json.dump({"FerrarisSet": {"err": pv[1]}})) end
       var lm = self.light_mode()
       for k : p.keys()
@@ -781,6 +797,7 @@ class Ferraris
   # Rows or digits per row changed: the accepted values are dropped.
   def plaus_apply()
     import global
+    if self.lw != nil self.lw.apply() end          # LoRaWAN settings (on/off, spacing, heartbeat)
     var P = global.FerrarisPlaus
     var rows = self.cfg["rows"]
     if !isinstance(rows, list) rows = [] end
@@ -984,6 +1001,7 @@ else
   # inside a block, so set it through the global module
   var wd = tasmota.wd           # reset when the nested load() below returns
   load((size(wd) > 0 ? wd : "/") + "ferraris_plaus.be")      # defines the class FerrarisPlaus
+  load((size(wd) > 0 ? wd : "/") + "ferraris_lw.be")         # FerrarisLw, FerrarisLwApp (LoRaWAN)
   global.ferraris = Ferraris(wd)
   load(global.ferraris.file("ferraris_ui.be"))
 end
