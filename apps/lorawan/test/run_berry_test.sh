@@ -4,6 +4,9 @@
 #                          band/power refusal, on/off, keys) and lorawan_ui.be (routes, page) with mocks
 #                          of tasmota, webserver and crypto (berry/mock; crypto is NOT AES: the real
 #                          vectors are checked on the device with LwSelfTest)
+#   berry/test_eu868.be    EU868 (TTN): limits, duty cycle, joins, Join Accept/CFList, MAC commands, RX2,
+#                          with a real AES-128 in Berry (berry/mock/aes_real.be) and independent vectors
+#                          (gen_vectors.py)
 # The key and state files on the FS root are redirected to a temporary directory.
 # Needs a native Berry interpreter: BERRY=/path/to/berry (Tasmota's lib/libesp32/berry, `make`).
 # usage: apps/lorawan/test/run_berry_test.sh [test .be ...]   (default: every berry/test_*.be)

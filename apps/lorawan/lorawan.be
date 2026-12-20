@@ -2,7 +2,8 @@
 #
 # Owns the radio, the keys (/lorawan_keys.json), the session and frame counter (/lorawan_state.json),
 # joins with back-off, queues uplinks (one per FPort, fair between ports), keeps the duty cycle and
-# refuses to transmit outside 433.05-434.79 MHz or above 10 dBm. Other apps use it through
+# refuses to transmit outside the region's band or power: EU433 (default; single channel, e.g. a
+# Tasmota LoRaWAN bridge) 433.05-434.79 MHz, 10 dBm, 10 %; EU868 (e.g. TTN) 867.0-868.6 MHz, 14 dBm, 1 %. Other apps use it through
 # global.lorawan (API below, README "API"); they must look it up when they use it, never at load
 # time: Tasmota loads the .tapp files in directory order, so this app may load after them, or not at all.
 #
@@ -34,11 +35,11 @@ import string
 
 class LoRaWanApp
   static API = 1
-  static JOIN_BACKOFF = [60, 120, 300, 600, 1800, 3600]    # s after the n-th Join Request without answer
+  static JOIN_BACKOFF = {"EU433": [60, 120, 300, 600, 1800, 3600],   # s after the n-th Join Request without answer
+                         "EU868": [180, 300, 600, 1800, 3600]}       # SF12 Join Request: 1.5 s on air
+  static JOIN_MAX = {"EU868": 8}        # stop after this many unanswered Join Requests in a row (LwJoin starts again)
   static HOLD_MS = 60000
   static HOLD_MAX_MS = 600000
-  static FREQ = [433.1, 434.7]          # MHz as LoRaConfig shows it (1 decimal) = 433.05-434.79 MHz band
-  static MAX_DBM = 10
   static HOUR = 3600000
   var api
   var wd                                # where the app's files are (tapp or "/")
@@ -49,6 +50,7 @@ class LoRaWanApp
   var ev_cbs, dn_cbs                    # [cb], [[fport or nil, cb]]
   var want_join                         # a consumer or the user asked for a join
   var join_n, next_join                 # Join Requests without answer; millis of the next allowed one
+  var join_stop                         # JOIN_MAX unanswered: no more joins until LwJoin / Join now / restart
   var started                           # the radio was set since boot / since switched on
   var last_up                           # {"utc","fport","fcnt","size","airtime_ms"}
   var err                               # last error text (nil = none)
@@ -97,7 +99,7 @@ class LoRaWanApp
     if e != nil self.err = "radio outside limits: " + e return self.err end
     if !self.node.start() self.err = "radio refused" return self.err end
     self.started = true
-    self.frames += 1                    # LoRaConfig: one empty frame
+    if !self.node.st.find("retune") self.frames += 1 end   # LoRaConfig: one empty frame (stock firmware)
     self.err = nil
     log("LWA: on" + (self.node.joined() ? f", session restored (DevAddr {self.node.st['devaddr']:08X}, FCnt {self.node.st['fcnt']})" : ", not joined"), 2)
     self.kick(100)
@@ -120,9 +122,10 @@ class LoRaWanApp
     var fr = c.find("Frequency")
     if isinstance(fr, list) fr = fr[0] end
     var p = c.find("OutputPower")
+    var g = self.node.reg()
     if type(fr) != "real" && type(fr) != "int" return "LoRaConfig shows no frequency" end
-    if fr < self.FREQ[0] || fr > self.FREQ[1] return format("radio at %.1f MHz, outside 433.05-434.79 MHz", fr) end
-    if type(p) != "int" || p > self.MAX_DBM return format("radio power %s dBm, above %i dBm", str(p), self.MAX_DBM) end
+    if fr < g["shown"][0] || fr > g["shown"][1] return format("radio at %.1f MHz, outside %.2f-%.2f MHz", fr, g["band"][0], g["band"][1]) end
+    if type(p) != "int" || p > g["dbm"] return format("radio power %s dBm, above %i dBm", str(p), g["dbm"]) end
     return nil
   end
 
@@ -229,13 +232,14 @@ class LoRaWanApp
 
   # ---------------------------------------------------------------- join
   def ask_join()
-    if self.want_join return end
+    if self.want_join || self.join_stop return end
     self.want_join = true
     self.kick(20)
   end
 
   def on_joined()
     self.join_n = 0
+    self.join_stop = false
     self.next_join = nil
     self.want_join = false
     self.err = nil
@@ -245,6 +249,15 @@ class LoRaWanApp
 
   def on_join_failed()
     var s = self.next_join != nil ? (self.next_join - tasmota.millis()) / 1000 : 0
+    var mx = self.JOIN_MAX.find(self.node.region())
+    if mx != nil && self.join_n >= mx
+      self.want_join = false
+      self.join_stop = true
+      self.err = format("%i Join Requests unanswered: stopped (LwJoin to try again)", self.join_n)
+      log("LWA: " + self.err, 2)
+      self.emit("join failed", {"reason": "no Join Accept", "retry_s": nil, "stopped": true})
+      return
+    end
     self.err = "no Join Accept"
     self.emit("join failed", {"reason": "no Join Accept", "retry_s": s > 0 ? s : 0})
   end
@@ -253,15 +266,16 @@ class LoRaWanApp
     if self.next_join != nil && now - self.next_join < 0 return end
     var w = self.node.tx_wait()
     if w > 0 self.kick(w + 20) return end
+    self.node.prepare(true)                          # EU868 with retune: one of the join channels
     var e = self.driver_err()
     if e != nil self.err = e return end
     self.node.join()
     if self.node.joining == nil return end           # duty cycle: the node sets its own timer
-    var b = self.JOIN_BACKOFF
+    var b = self.JOIN_BACKOFF[self.node.region()]
     self.next_join = now + b[self.join_n < size(b) ? self.join_n : size(b) - 1] * 1000
     self.join_n += 1
     self.frames += 1
-    self.air_add(now, self.node.airtime(23))
+    self.air_add(now, self.node.last_air != nil ? self.node.last_air : self.node.airtime(23))
   end
 
   # user: forget the session and join at once (no back-off)
@@ -271,6 +285,7 @@ class LoRaWanApp
     self.forget()
     self.node.joining = nil
     self.join_n = 0
+    self.join_stop = false
     self.next_join = nil
     self.want_join = true
     self.pump()
@@ -335,6 +350,7 @@ class LoRaWanApp
     if size(self.queue) == 0 return end
     var w = self.node.tx_wait()
     if w > 0 self.kick(w + 20) return end
+    self.node.prepare(false)                         # EU868 with retune: an enabled channel
     var e = self.driver_err()
     if e != nil
       self.err = e
@@ -351,7 +367,7 @@ class LoRaWanApp
       self.emit("send failed", {"fport": p, "reason": e})
       return
     end
-    var t = self.node.airtime(size(q["p"]) + 13)
+    var t = self.node.last_air
     self.served[p] = now
     self.frames += 1
     self.air_add(now, t)
@@ -396,6 +412,7 @@ class LoRaWanApp
       n.forget()
       n.joining = nil
       self.join_n = 0
+      self.join_stop = false
       self.next_join = nil
       self.drop_all("not joined")
       log("LWA: keys saved (DevEUI " + n.rev(n.deveui).tohex() + "), session forgotten", 2)
@@ -419,7 +436,10 @@ class LoRaWanApp
              "ready": self.ready(), "next_tx_ms": n.tx_wait(), "holds": hl, "queue": ql, "last_up": self.last_up,
              "err": self.err, "radio": r, "radio_ok": n.radio_err(r) == nil, "frames": self.frames,
              "airtime_ms": n.stats["airtime_ms"], "airtime_1h_ms": self.air_hour(now), "tx": n.stats["tx"],
-             "rx": n.stats["rx"], "down": n.stats["down"], "join_req": n.stats["join_req"], "want_join": self.want_join}
+             "rx": n.stats["rx"], "down": n.stats["down"], "join_req": n.stats["join_req"], "want_join": self.want_join,
+             "region": n.region(), "limits": n.limits(), "duty_pct": 100.0 / n.dc(), "retune": n.st.find("retune") == true,
+             "rx_opt": n.st.find("rx", 0), "cfg_frames": n.stats["cfg_frames"], "mac": n.stats["mac"], "mac_ans": n.stats["mac_ans"],
+             "join_n": self.join_n, "join_stop": self.join_stop == true}
     if n.stats.find("rssi") != nil s["rssi"] = n.stats["rssi"] s["snr"] = n.stats["snr"] end
     if self.next_join != nil && !n.joined()
       var j = (self.next_join - now) / 1000
@@ -431,7 +451,9 @@ class LoRaWanApp
       s["joined_utc"] = n.st.find("joined")
       s["nwkskey_sha"] = n.hash8(bytes(n.st["nwkskey"]))
       s["appskey_sha"] = n.hash8(bytes(n.st["appskey"]))
+      s["session"] = n.mac_status()
     end
+    if n.stats.find("rx_window") != nil s["rx_window"] = n.stats["rx_window"] end
     return s
   end
 
@@ -455,9 +477,48 @@ class LoRaWanApp
     tasmota.add_cmd("LwForget", def (cmd, idx, payload) self.forget() self.resp("LwForget", "done") end)
     tasmota.add_cmd("LwRadio", def (cmd, idx, payload, payload_json) self.cmd_radio(payload_json) end)
     tasmota.add_cmd("LwSelfTest", def (cmd, idx, payload) self.resp("LwSelfTest", self.node.selftest()) end)
+    tasmota.add_cmd("LwRegion", def (cmd, idx, payload) self.cmd_region(string.toupper(str(payload))) end)
+    tasmota.add_cmd("LwRetune", def (cmd, idx, payload)
+      var n = self.node
+      if payload == "1" || payload == "0"
+        n.st["retune"] = payload == "1"
+        n.save()
+      end
+      self.resp("LwRetune", n.st.find("retune") == true ? 1 : 0)
+    end)
+    tasmota.add_cmd("LwRx", def (cmd, idx, payload)
+      var n = self.node
+      if payload == "0" || payload == "1" || payload == "2"
+        n.st["rx"] = int(payload)
+        n.save()
+      end
+      self.resp("LwRx", n.st.find("rx", 0))
+    end)
   end
 
-  # LwRadio [{"OutputPower":5}]: radio overrides within 433.05-434.79 MHz and 10 dBm, saved; applied when on
+  # LwRegion [EU433|EU868]: another region is another network: the session and the radio overrides are
+  # forgotten (DevNonce kept); when on, the radio is set to the new region at once
+  def cmd_region(r)
+    var n = self.node
+    if r != "" && r != n.region()
+      if !n.REGIONS.contains(r) return self.resp("LwRegion", "refused: EU433 or EU868") end
+      n.st["region"] = r
+      if n.st.contains("radio") n.st.remove("radio") end
+      self.forget()
+      n.joining = nil
+      self.join_n = 0
+      self.join_stop = false
+      self.next_join = nil
+      if self.started
+        n.apply_radio()
+        if !n.st.find("retune") self.frames += 1 end
+      end
+      log("LWA: region " + r + ", session forgotten", 2)
+    end
+    self.resp("LwRegion", {"Region": n.region(), "Limits": n.limits(), "Radio": n.radio()})
+  end
+
+  # LwRadio [{"OutputPower":5}]: radio overrides within the region's band and power, saved; applied when on
   def cmd_radio(pj)
     var n = self.node
     if isinstance(pj, map)
@@ -465,8 +526,7 @@ class LoRaWanApp
       var o0 = n.st.find("radio", {})
       for k : o0.keys() o[k] = o0[k] end
       for k : pj.keys() o[k] = pj[k] end
-      var r = {}
-      for k : n.RADIO.keys() r[k] = n.RADIO[k] end
+      var r = n.defaults()
       for k : o.keys() r[k] = o[k] end
       var e = n.radio_err(r)
       if e != nil return self.resp("LwRadio", "refused: " + e) end
@@ -474,7 +534,7 @@ class LoRaWanApp
       n.save()
       if self.started
         n.apply_radio()
-        self.frames += 1
+        if !n.st.find("retune") self.frames += 1 end
       end
     end
     self.resp("LwRadio", n.radio())

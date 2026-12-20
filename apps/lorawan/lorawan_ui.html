@@ -41,7 +41,7 @@
 <div id=lwa>
 <div class=lc>
 <h3 class=lh>LoRaWAN node<span id=lver>API -</span></h3>
-<div class=lsm>One LoRaWAN device (OTAA, class A, 433 MHz) for the apps on this Tasmota. Apps such as the Ferraris reader send through it; nothing is sent while it is off.</div>
+<div class=lsm>One LoRaWAN device (OTAA, class A; EU433 or EU868) for the apps on this Tasmota. Apps such as the Ferraris reader send through it; nothing is sent while it is off.</div>
 <dl id=lst class=lst><dt>Status</dt><dd>-</dd></dl>
 <div class=lbar>
 <button id=lbOn class=p>Switch on</button>
@@ -97,7 +97,8 @@ function show(s){
  if(s.queue&&s.queue.length)add('Waiting','FPort '+esc(s.queue.join(', ')));
  add('Sent since start',s.frames+' frames, '+(s.airtime_ms/1000).toFixed(1)+' s on air ('+(s.airtime_1h_ms/1000).toFixed(1)+' s in the last hour)');
  var R=s.radio||{};
- add('Radio',esc(typeof R.Frequency=='number'?+R.Frequency.toFixed(3):R.Frequency)+' MHz, SF'+esc(R.SpreadingFactor)+', '+esc(R.Bandwidth)+' kHz, CR 4/'+esc(R.CodingRate4)+', '+esc(R.OutputPower)+' dBm '+(s.radio_ok?tag('lok','inside limits'):tag('lbad','outside 433.05-434.79 MHz / 10 dBm')));
+ add('Radio',esc(typeof R.Frequency=='number'?+R.Frequency.toFixed(3):R.Frequency)+' MHz, SF'+esc(R.SpreadingFactor)+', '+esc(R.Bandwidth)+' kHz, CR 4/'+esc(R.CodingRate4)+', '+esc(R.OutputPower)+' dBm '+(s.radio_ok?tag('lok','inside limits'):tag('lbad','outside '+esc(s.limits||''))));
+ add('Region',esc(s.region||'EU433')+', '+esc(s.limits||'')+', duty cycle '+esc(s.duty_pct)+' %'+(s.retune?', retune':''));
  if(s.rssi!=null)add('Last received','RSSI '+esc(s.rssi)+' dBm, SNR '+esc(s.snr)+' dB');
  add('Last error',s.err?'<span style="color:var(--le)">'+esc(s.err)+'</span>':'none');
  $('lst').innerHTML=r.join('');
