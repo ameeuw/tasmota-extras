@@ -1,0 +1,28 @@
+#!/bin/sh
+# Host tests of the ferraris app (native Berry, no device):
+#   berry/test_plaus.be  the decision logic in ferraris_plaus.be (pure Berry)
+#   berry/test_glue.be   ferraris.be / ferraris_ui.be around it, with mocks of tasmota, webserver,
+#                        cam, TFL, light and path (berry/mock); the app's files on the FS root are
+#                        redirected to a temporary directory
+# Needs a native Berry interpreter: BERRY=/path/to/berry (Tasmota's lib/libesp32/berry, `make`).
+# usage: apps/ferraris/test/run_berry_test.sh [test .be ...]   (default: every berry/test_*.be)
+set -e
+D=$(cd "$(dirname "$0")" && pwd)
+SRC=$(cd "$D/.." && pwd)
+BERRY=${BERRY:-berry}
+[ $# -gt 0 ] || set -- "$D"/berry/test_*.be
+fails=0
+for T in "$@"; do
+  T=$(cd "$(dirname "$T")" && pwd)/$(basename "$T")
+  W=${TMPDIR:-/tmp}/ferraris_berry_test; rm -rf "$W"; mkdir -p "$W"
+  for f in "$SRC"/*.be; do
+    sed -e "s#\"/ferraris.json\"#\"$W/ferraris.json\"#" -e "s#\"/ferraris_state.json\"#\"$W/ferraris_state.json\"#" "$f" > "$W/$(basename "$f")"
+  done
+  { echo "import global"; echo "global._SRC='$W'"; echo "global._OUT='$W'"; echo "global._TEST='$D/berry'"
+    echo "var _f=open(\"$T\") var _s=_f.read() _f.close() compile(_s)()"; } > "$W/run.be"
+  echo "== $(basename "$T")"
+  out=$(cd "$W" && "$BERRY" "$W/run.be" 2>&1) || true
+  echo "$out" | grep -v '^ok: '
+  echo "$out" | grep -q '^all passed$' || fails=$((fails + 1))
+done
+exit $fails
