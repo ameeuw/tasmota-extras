@@ -7,12 +7,15 @@
 # Routes (all answer JSON unless noted):
 #   GET  /ferraris            the page
 #   GET  /fer_cfg[?reload=1]  current config (reload=1 re-reads /ferraris.json = Revert)
-#   GET  /fer_snap?mode=N     fresh JPEG (image/jpeg) at framesize N (default: configured)
+#   GET  /fer_snap?mode=N     fresh JPEG (image/jpeg) at framesize N (default: configured).
+#                             Light mode "read": the first request switches the light on and answers
+#                             202 {"wait":ms}; ask again after that time for the lit picture
 #   POST /fer_test  j=<json>  start an async test read with unsaved settings:
 #                             {"rois":[[x,y,w,h]..],"rows":[..],"mode":10,"frames":1,"bgr":false,"thr":0.6}
 #   GET  /fer_st              progress / result: {"busy","i","n","el","seq","err","heap","test","last"}
 #   GET  /fer_crops.bmp       20x32 crops the model saw in the last test read (image/bmp)
-#   POST /fer_save  j=<json>  write /ferraris.json (rois, rows, names, mode, frames, bgr, thr, auto)
+#   POST /fer_save  j=<json>  write /ferraris.json (rois, rows, names, mode, frames, bgr, thr, auto,
+#                             light, light_ms)
 
 import webserver
 import json
@@ -40,8 +43,8 @@ class FerrarisUI
     webserver.on("/fer_save", / -> self.h_save(), webserver.HTTP_POST)
   end
 
-  def send_json(s)
-    webserver.content_open(200, "application/json")
+  def send_json(s, code)
+    webserver.content_open(code != nil ? code : 200, "application/json")
     webserver.content_send(s)
     webserver.content_close()
   end
@@ -96,12 +99,21 @@ class FerrarisUI
       mode = int(webserver.arg("mode"))
       if self.f.MODES.find(mode) == nil mode = nil end
     end
+    # The page may ask for two pictures at once (page load + LLM): all snapshots share the "snap" hold,
+    # released 1 s after the last picture, or 5 s after the expected retry if the client never came back
+    var w = self.f.light_hold("snap")
+    self.f.light_release_in("snap", w + 5000)
+    if w > 0
+      self.send_json(json.dump({"wait": w}), 202)
+      return nil
+    end
     var jpg
     try
       jpg = self.f.snap_jpeg(mode)
     except .. as e, m
       log("FER: snap error " + str(e) + " " + str(m), 1)
     end
+    self.f.light_release_in("snap", 1000)
     if jpg == nil || size(jpg) < 500
       webserver.content_open(503, "text/plain")
       webserver.content_send("camera error")
@@ -143,6 +155,17 @@ class FerrarisUI
     var o = {"rois": r, "rows": rows, "mode": mode, "frames": fr, "bgr": p.find("bgr") == true, "thr": thr}
     if p.contains("names") && isinstance(p["names"], list) o["names"] = p["names"] end
     if p.contains("auto") o["auto"] = int(p["auto"]) end
+    if p.contains("light")
+      if self.f.LIGHT_MODES.find(p["light"]) == nil
+        self.send_json('{"err":"bad light mode"}')
+        return nil
+      end
+      o["light"] = p["light"]
+    end
+    if p.contains("light_ms")
+      var lw = int(p["light_ms"])
+      o["light_ms"] = lw < 0 ? 0 : (lw > 10000 ? 10000 : lw)
+    end
     return o
   end
 
@@ -192,10 +215,12 @@ class FerrarisUI
     if self.f.busy return self.send_json('{"err":"busy (a read is running), try again"}') end
     var c = self.f.cfg
     var changed = json.dump(c["rois"]) != json.dump(o["rois"])
+    var lm = self.f.light_mode()
     for k : o.keys() c[k] = o[k] end
     if !c.contains("auto") c["auto"] = 0 end
     if changed self.f.good = [] end
     self.f.save_cfg()
+    if self.f.light_mode() != lm self.f.light_apply() end
     var a = int(c["auto"])
     if a != self.f.auto_s
       # first read after one interval (FerrarisAuto reads at once; not wanted inside a handler)
