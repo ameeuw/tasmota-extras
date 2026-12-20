@@ -73,7 +73,7 @@ LoRaWAN 1.0.3 (register the device as MAC 1.0.3, PHY 1.0.3 rev A; the DevNonce i
 | allowed to transmit | 433.05-434.79 MHz, 10 dBm | 867.0-868.6 MHz (125 kHz channels inside), 14 dBm |
 | duty cycle | 10 % | 1 % (or the network's `DutyCycleReq`, if stricter) |
 | Join Request back-off | 60, 120, 300, 600, 1800, 3600 s | 180, 300, 600, 1800, 3600 s; stops after 8 unanswered (until `LwJoin`, new keys or a restart) |
-| receive windows | continuous receive on the uplink channel (= RX1) | the same; with `LwRetune 1` also RX2 (869.525 MHz, SF9) and channel hopping |
+| receive windows | continuous receive on the uplink channel (= RX1) | the same; with `LwRetune 1` also RX2 (869.525 MHz; Join Accept at DR0 = SF12, data at the Join Accept's RX2 DR, TTN: SF9) and channel hopping |
 
 **Duty cycle:** every frame counts, the Join Requests (1.5 s at SF12) and the empty frame that `LoRaConfig` sends
 on stock firmware (0.66 s at SF12): the next frame waits 99 x the airtime (1 %).
@@ -90,8 +90,8 @@ and `DeviceTimeAns` are logged. The first unknown command ends the parsing (its 
 
 **Receive windows.** Tasmota's driver receives continuously on its configured channel and spreading factor (with
 `LoRaOption6 1`: inverted IQ). After an uplink that is the uplink's channel and data rate, which is RX1 (TTN: RX1
-offset 0, RxDelay 5 s), so RX1 needs no timing. RX2 (869.525 MHz, SF9 on TTN) needs a `LoRaConfig` just before
-RxDelay + 1 s. On stock firmware every `LoRaConfig` with arguments transmits an empty frame (it restarts the receiver
+offset 0, RxDelay 5 s), so RX1 needs no timing. RX2 (869.525 MHz; TTN sends a Join Accept there at SF12 and data
+downlinks at SF9) needs a `LoRaConfig` just before RxDelay + 1 s. On stock firmware every `LoRaConfig` with arguments transmits an empty frame (it restarts the receiver
 that way); the app then never retunes: one channel (the radio's frequency), RX1 only. On a firmware whose
 `LoRaConfig` does not transmit (see below), `LwRetune 1` lets the app hop over the enabled channels (Join
 Requests over 868.1/868.3/868.5) and listen in RX2: `LwRx 1` (RX1 only), `LwRx 2` (RX2 only) or `LwRx 0` (auto: Join

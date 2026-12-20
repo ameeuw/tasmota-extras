@@ -41,13 +41,14 @@ class lorawan_node
   static STATE = "/lorawan_state.json"
   # band: uplink channels (125 kHz) must lie inside (MHz); shown: the same as LoRaConfig shows it (1 decimal);
   # dbm: max output power; dc: the next frame may start dc x airtime after the start of this one
-  # (EU433 10 %, EU868 1 %); join: default (join) channels; rx2: RX2 [MHz, DR] of the network (TTN: DR3)
+  # (EU433 10 %, EU868 1 %); join: default (join) channels; rx2: RX2 [MHz, DR] until the Join Accept's DLSettings
+  # (the Join Accept itself comes in RX2 with the regional default DR0, also on TTN; TTN's DLSettings then say DR3)
   static REGIONS = {
     "EU433": {"band": [433.05, 434.79], "shown": [433.1, 434.7], "dbm": 10, "dc": 10, "single": true,
               "radio": {"Region": 3, "Frequency": 433.175, "Bandwidth": 125, "SpreadingFactor": 9, "CodingRate4": 5,
                         "SyncWord": 52, "OutputPower": 2, "PreambleLength": 8, "CrcBytes": 2, "ImplicitHeader": 0}},
     "EU868": {"band": [867.0, 868.6], "shown": [867.0, 868.6], "dbm": 14, "dc": 100, "single": false, "eirp": 16,
-              "join": [868.1, 868.3, 868.5], "rx2": [869.525, 3],
+              "join": [868.1, 868.3, 868.5], "rx2": [869.525, 0],
               "radio": {"Region": 0, "Frequency": 868.1, "Bandwidth": 125, "SpreadingFactor": 12, "CodingRate4": 5,
                         "SyncWord": 52, "OutputPower": 14, "PreambleLength": 8, "CrcBytes": 2, "ImplicitHeader": 0}}
   }
@@ -82,7 +83,23 @@ class lorawan_node
     self.st = {}
     self.load_state()
     self.err = self.load_keys()
+    self.restore_dc()
   end
+
+  # the duty cycle of the last frame before a restart: with a valid clock the rest of its off-time,
+  # without one (no NTP) the whole off-time from now
+  def restore_dc()
+    var l = self.st.find("last_tx")
+    if type(l) != 'instance' || size(l) != 2 return end
+    var off = l[1] * self.dc()
+    var now = tasmota.rtc()["utc"]
+    if now > 1700000000 && l[0] > 1700000000
+      off -= (now - l[0]) * 1000
+    end
+    if off > 0 self.next_tx = tasmota.millis() + off end
+  end
+
+  def note_tx(n) self.st["last_tx"] = [int(tasmota.rtc()["utc"]), self.airtime(n)] end
 
   # no deinit(): a node collected after a reload must not remove the rule of the new one (same rule id);
   # the app calls stop() itself
@@ -412,6 +429,7 @@ class lorawan_node
     end
     var dn = (self.st.find("devnonce", 0) + 1) & 0xFFFF
     self.st["devnonce"] = dn
+    self.note_tx(23)
     self.save()                                         # a DevNonce is never used twice
     var m = bytes("00") .. self.joineui .. self.deveui
     m.add(dn, 2)
@@ -570,6 +588,7 @@ class lorawan_node
     m = m .. self.frame_mic(bytes(self.st["nwkskey"]), da, fc, 0, m)
     self.st["fcnt"] = fc + 1
     self.st["mac_up"] = []                              # once: the network asks again if it needs to
+    self.note_tx(size(m))
     self.save()                                         # never reuse an FCnt, even after a restart
     if self.txf == nil self.prepare(false) end
     var f = self.txf

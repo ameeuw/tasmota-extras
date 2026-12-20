@@ -286,7 +286,7 @@ js = size(sends())
 for i : 1 .. 400 if size(sends()) > js break end T.run(1) end
 T.run((sends()[-1][0] + 6000 - T.ms) / 1000.0)        # RX2 opens 6 s after the Join Request
 for e : T.tl[j0 ..] if string.find(e[1], "869.525") >= 0 tune2 = true end end
-check(tune2 && N.rxw == 2 && T.lora_cfg["SpreadingFactor"] == 9 && N.joining != nil && N.joining[0] == 7, "auto, 2nd Join Request: listens in RX2 (869.525 MHz SF9) when the window opens")
+check(tune2 && N.rxw == 2 && T.lora_cfg["SpreadingFactor"] == 12 && N.joining != nil && N.joining[0] == 7, "auto, 2nd Join Request: listens in RX2 (869.525 MHz, SF12 = DR0 as TTN sends the Join Accept there) when the window opens")
 rx(JA_CF)
 check(N.joined() && N.st["rxw"] == 2 && N.use_rx2(false), "Join Accept received in RX2: RX2 becomes the window for data downlinks (auto)")
 
@@ -301,6 +301,27 @@ T.run(A.next_tx_ms() / 1000.0 + 1)
 A.send(2, bytes("09"))
 T.run(0.1)
 check(last_phy().get(6, 2) == fc, "frame counter continues (" + str(fc) + ")")
+# duty cycle across a restart (restore_dc at boot): with a valid clock the rest of the last frame's 1 % off-time,
+# without one (no NTP) all of it. The mock's clock is a float, so the times are set as integers here.
+T.run(A.next_tx_ms() / 1000.0 + 1)
+A.send(2, bytes("0A"))
+T.run(0.1)
+var air = N.airtime(size(last_phy()))
+check(json.load(rd(NF))["last_tx"][1] == air, "the last frame's airtime is saved with the state (" + str(air) + " ms)")
+var utc0 = T.utc
+T.utc = 1797600000
+N.st["last_tx"] = [1797599990, air] N.next_tx = 0
+N.restore_dc()
+check(N.tx_wait() == air * 100 - 10000, "restart 10 s after a frame: waits the rest of its off-time (" + str(N.tx_wait()) + " ms)")
+T.utc = 1000
+N.next_tx = 0
+N.restore_dc()
+check(N.tx_wait() == air * 100, "restart without a valid clock: waits the whole off-time (" + str(N.tx_wait()) + " ms)")
+T.utc = utc0
+T.lora = [] T.tl = [] T.drivers = [] T.rules = {} T.timers = {}
+A = boot()
+N = A.node
+check(A.next_tx_ms() > 0 && N.stats["tx"] == 0, "after a real reboot the node waits too (" + str(A.next_tx_ms()) + " ms)")
 
 # ---------------------------------------------------------------- back to EU433: the bridge setup as before
 r = cmd("LwRegion EU433")
