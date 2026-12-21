@@ -26,6 +26,15 @@
 #           row keeps the last good value of that digit position (kept in RAM, reset on ROI change)
 #   model = model file name (optional; default above)
 #   auto  = periodic read interval in s, started 60 s after boot (0 = off; set from the web UI)
+#   light = illumination (the Tasmota light, e.g. the WS2812 strip): "read" (default) = on only
+#           while a picture is taken, "on" = always on, "none" = not touched by the app
+#   light_ms = "read" only: wait this long after switching the light on before the picture
+#           (camera auto exposure must settle; default 2500)
+#   plaus, unit_wh, max_kw, dir, rebase, rebase_h, rebase_n, confirm, confirm_new
+#         = plausibility check of the readings (ferraris_plaus.be, README "Accepted reading")
+#   lw, lw_space, lw_hb = LoRaWAN uplink of the accepted values (ferraris_lw.be, README "LoRaWAN uplink"):
+#         on/off (default off), minimum spacing and heartbeat in minutes. Sent through the LoRaWAN app
+#         (lorawan.tapp, global.lorawan), which owns the radio, keys and session; the keys are NOT here.
 #
 # Commands:
 #   FerrarisRead            capture + classify all ROIs (async; result in log, published
@@ -39,6 +48,12 @@
 #   FerrarisRois [json]     show or replace the ROI list (saved to ferraris.json)
 #   FerrarisSet {"k":v}     change mode/frames/bgr/rows/names/thr/auto (saved)
 #   FerrarisAuto <sec>      periodic reading every <sec> seconds, 0 = off (runtime only)
+#   FerrarisState           accepted reading per row (plausibility check)
+#   FerrarisAccept<n> [v]   accept value v for row n (default: the last read of that row)
+#   FerrarisReset<n>        forget the accepted value of row n (0 = all rows)
+#   FerrarisLw              LoRaWAN status (no keys; LoRaWAN app installed/too old, joined, last uplink)
+#   FerrarisLwSend          one LoRaWAN uplink of the accepted values now, handed to the LoRaWAN app
+#                           (the spacing does not apply; its duty cycle and running reads still hold it back)
 #
 # Web UI: ferraris_ui.be (loaded at the end of this file) serves /ferraris.
 
@@ -57,6 +72,11 @@ class Ferraris
   static MODES = [6, 8, 10, 11]
   static TFL_BOOT_MS = 8000    # load the model this long after boot (before any camera use, no inference)
   static TFL_SETTLE_MS = 2000  # min. time between TFL.load and the first TFL.input
+  static LIGHT_MODES = ["read", "on", "none"]
+  static LIGHT_MS = 2500       # default settle time after light on (measured: 1.2 s too short, 2 s enough)
+  static LIGHT_GUARD_MS = 20000  # light forced off this long after the settle time if nobody released it
+  static STATE_FILE = "/ferraris_state.json"         # accepted values (plausibility check)
+  static TIME_MIN = 1700000000 # utc below this: clock not set
   var wd                  # "/ferraris.tapp#" when loaded from the archive, "" for loose files
   var cfg, cfg_src        # cfg_src: file the config was read from (nil = built-in defaults)
   var cam_mode            # mode the camera was last set up with (nil = not yet)
@@ -67,9 +87,16 @@ class Ferraris
   var last, auto_s, good
   var test, test_crops, test_seq, err
   var tfl_begun, tfl_t, tfl_stack   # TFL.begin done (never again in this VM), load time, task stack high-water
+  var holds, lit_t        # light users (tag -> true); millis when the app switched the light on (nil = not on)
+  var plaus, plaus_rows   # FerrarisPlaus instance (nil = check off); rows it was set up for
+  var st_writes           # writes of STATE_FILE since boot
+  var test_hook           # TEST ONLY: FerrarisInject works only after `Br ferraris.test_hook=true` (off at boot)
+  var lw                  # FerrarisLwApp: LoRaWAN uplink of the accepted values (ferraris_lw.be)
 
   def init(wd)
     self.wd = (wd != nil) ? wd : ""
+    self.st_writes = 0
+    self.test_hook = false
     self.load_cfg()
     self.frame = img()
     self.out = bytes(-44)
@@ -77,14 +104,25 @@ class Ferraris
     self.busy = false
     self.auto_s = 0
     self.test_seq = 0
+    self.holds = {}
+    self.light_apply()
     tasmota.add_cmd("FerrarisRead", def (cmd, idx, payload) self.cmd_read() end)
     tasmota.add_cmd("FerrarisLast", def (cmd, idx, payload)
-      if self.last == nil tasmota.resp_cmnd_error() else tasmota.resp_cmnd(json.dump({"Ferraris": self.last})) end
+      if self.last == nil return tasmota.resp_cmnd_error() end
+      if self.plaus != nil self.last["accepted"] = self.plaus_status() end
+      tasmota.resp_cmnd(json.dump({"Ferraris": self.last}))
     end)
     tasmota.add_cmd("FerrarisSnap", def (cmd, idx, payload) self.cmd_snap() end)
     tasmota.add_cmd("FerrarisRois", def (cmd, idx, payload) self.cmd_rois(payload) end)
     tasmota.add_cmd("FerrarisSet", def (cmd, idx, payload) self.cmd_set(payload) end)
     tasmota.add_cmd("FerrarisAuto", def (cmd, idx, payload) self.cmd_auto(payload) end)
+    tasmota.add_cmd("FerrarisState", def (cmd, idx, payload) self.cmd_state() end)
+    tasmota.add_cmd("FerrarisAccept", def (cmd, idx, payload) self.cmd_accept(idx, payload) end)
+    tasmota.add_cmd("FerrarisReset", def (cmd, idx, payload) self.cmd_reset(idx) end)
+    tasmota.add_cmd("FerrarisInject", def (cmd, idx, payload) self.cmd_inject(payload) end)
+    tasmota.add_driver(self)      # save_before_restart
+    import global
+    self.lw = global.FerrarisLwApp(self)
     # TFL is loaded once, early and quietly: the interpreter (AllocateTensors) is built in its task
     # long before the first input, and the PSRAM arena is allocated before the camera buffers.
     # No inference runs at boot, so a TFL problem cannot cause a boot loop.
@@ -100,7 +138,7 @@ class Ferraris
   ###################################################################### config
   def default_cfg()
     return {"mode": 10, "frames": 1, "bgr": false, "rows": [6, 6], "names": ["I", "II"],
-            "thr": 0.6, "auto": 0, "rois": []}
+            "thr": 0.6, "auto": 0, "rois": [], "light": "read", "light_ms": self.LIGHT_MS}
   end
 
   # read a JSON config file, nil if missing or invalid
@@ -136,6 +174,7 @@ class Ferraris
     end
     log("FER: config from " + (self.cfg_src != nil ? self.cfg_src : "built-in defaults"), 2)
     self.good = []
+    self.plaus_apply()
   end
 
   # path of a file shipped with the app (inside the .tapp, or next to the loose files)
@@ -186,6 +225,91 @@ class Ferraris
     end
     if t != n return nil end
     return o
+  end
+
+  ###################################################################### light
+  # Light mode "read": every picture holds the light (light_hold) and releases it after the
+  # capture (light_release); it goes off when the last user releases it. Several users may hold it
+  # at once (a page snapshot during an automatic read), so one never switches it off under another.
+  def light_mode()
+    var m = self.cfg.find("light", "read")
+    return self.LIGHT_MODES.find(m) != nil ? m : "read"
+  end
+
+  def light_ms()
+    var w = int(self.cfg.find("light_ms", self.LIGHT_MS))
+    return w < 0 ? 0 : (w > 10000 ? 10000 : w)
+  end
+
+  # switch the Tasmota light (not a relay); false if there is none. Sends nothing if the light is
+  # already in that state (each real change of the power state is a settings save with SetOption0 1)
+  def light_power(on)
+    import light
+    try
+      var l = light.get()
+      if l == nil return false end
+      if l.find("power") == on return true end
+      light.set({"power": on})
+      return true
+    except .. as e, m
+      log("FER: light " + str(m), 1)
+    end
+    return false
+  end
+
+  # at boot and after the mode was changed: "read" -> off, "on" -> on, "none" -> untouched
+  def light_apply()
+    tasmota.remove_timer("ferraris_light")
+    var was = self.lit_t != nil       # switched on by the app for a picture
+    self.holds = {}
+    self.lit_t = nil
+    var m = self.light_mode()
+    if m == "on" self.light_power(true)
+    elif m == "none"
+      if was self.light_power(false) end
+    else
+      self.light_power(false)
+      if tasmota.get_option(0) log("FER: SetOption0 is on: every light switch writes the settings to flash (see README)", 2) end
+    end
+  end
+
+  # take the light for a picture; returns ms still to wait (0 = capture now)
+  def light_hold(tag)
+    if self.light_mode() != "read" return 0 end
+    self.holds[tag] = true
+    if self.lw != nil self.lw.busy_changed() end   # no LoRaWAN frame during a picture
+    if self.lit_t == nil
+      self.light_power(true)
+      self.lit_t = tasmota.millis()
+      # safety net: off again even if a user never releases it (page closed during a snapshot)
+      tasmota.set_timer(self.light_ms() + self.LIGHT_GUARD_MS, def ()
+        if self.lit_t != nil log("FER: light not released (" + str(self.holds.keys()) + "), off", 2) end
+        self.light_off()
+      end, "ferraris_light")
+    end
+    var w = self.light_ms() - (tasmota.millis() - self.lit_t)
+    return w > 0 ? w : 0
+  end
+
+  def light_release(tag)
+    if self.holds.contains(tag) self.holds.remove(tag) end
+    if size(self.holds) == 0 && self.lit_t != nil self.light_off() end
+    if self.lw != nil self.lw.busy_changed() end
+  end
+
+  # release tag after ms (timer per tag; a later call replaces it)
+  def light_release_in(tag, ms)
+    var id = "ferraris_rel_" + tag
+    tasmota.remove_timer(id)
+    tasmota.set_timer(ms, / -> self.light_release(tag), id)
+  end
+
+  def light_off()
+    tasmota.remove_timer("ferraris_light")
+    self.holds = {}
+    if self.lit_t == nil return end
+    self.lit_t = nil
+    if self.light_mode() == "read" self.light_power(false) end
   end
 
   ###################################################################### camera
@@ -247,6 +371,8 @@ class Ferraris
     var acc = []
     var descs = []
     for r : rois descs.push(self.descriptor(r)) end
+    # fb_count is 1: the buffered frame may be from before the light went on
+    if self.lit_t != nil cam.get_image() end
     for f : 1 .. nf
       cam.get_image(self.frame, img.RGB888)
       var inf = self.frame.info()
@@ -391,11 +517,14 @@ class Ferraris
   end
 
   def abort(why)
+    self.light_release("read")
     log("FER: " + why, 1)
+    if self.job != nil && !self.job["test"] self.plaus_fail() end
     self.err = why
     self.busy = false
     self.crops = nil
     self.job = nil
+    if self.lw != nil self.lw.read_done() end
   end
 
   # build the result map. Uncertain = "not a digit" or confidence < thr.
@@ -456,33 +585,46 @@ class Ferraris
       self.test_seq += 1
       log("FER: test " + json.dump(r), 3)
     else
+      if self.plaus != nil
+        self.plaus_feed(j["rows"], self.res, real(j["thr"]))
+        r["accepted"] = self.plaus_status()
+      end
       self.last = r
       var js = json.dump({"Ferraris": r})
       log("FER: " + js, 2)
       tasmota.publish_result(js, "FERRARIS")
+      self.plaus_persist()
     end
+    if self.lw != nil self.lw.read_done() end      # a LoRaWAN uplink may follow 0.5 s later
   end
 
   # start an async read. opt (optional, for test reads from the web UI) may override
   # rois, rows, mode, frames, bgr, thr; opt["test"] = true keeps the result separate
   # (self.test, crops in self.test_crops) and does not touch last / last-good / MQTT.
   # opt["defer"] = true captures in a timer so an HTTP handler can return at once.
+  # Light mode "read": the light goes on here and the capture waits for light_ms in a timer.
   def read(opt)
     if self.busy log("FER: busy", 2) self.err = "busy" return false end
     var j = {"rois": self.cfg["rois"], "rows": self.cfg["rows"], "mode": int(self.cfg["mode"]),
              "frames": int(self.cfg["frames"]), "bgr": self.cfg["bgr"], "thr": self.cfg.find("thr", 0.6),
              "test": false}
     if opt != nil for k : opt.keys() j[k] = opt[k] end end
-    if size(j["rois"]) == 0 log("FER: no ROIs configured", 1) self.err = "no ROIs" return false end
-    if !self.tfl_start() self.err = (self.model == nil) ? "model file not found" : "TFL.load failed" return false end
+    if size(j["rois"]) == 0 log("FER: no ROIs configured", 1) self.err = "no ROIs" if !j["test"] self.plaus_fail() end return false end
+    if !self.tfl_start()
+      self.err = (self.model == nil) ? "model file not found" : "TFL.load failed"
+      if !j["test"] self.plaus_fail() end
+      return false
+    end
     self.busy = true
+    if self.lw != nil self.lw.busy_changed() end   # hold the LoRaWAN radio during the read
     self.err = nil
     self.job = j
     self.t0 = tasmota.millis()
     self.idx = 0
     self.crops = nil
-    if j.find("defer")
-      tasmota.set_timer(20, /-> self.start_job(), "ferraris")
+    var w = self.light_hold("read")
+    if w > 0 || j.find("defer")
+      tasmota.set_timer(w > 20 ? w : 20, /-> self.start_job(), "ferraris")
       return true
     end
     return self.start_job()
@@ -490,6 +632,7 @@ class Ferraris
 
   def start_job()
     var j = self.job
+    if j == nil self.light_release("read") return false end
     var crops
     try
       crops = self.capture_crops(j["rois"], j["mode"], j["frames"])
@@ -497,7 +640,14 @@ class Ferraris
       self.err = "capture error " + str(e) + " " + str(m)
       log("FER: " + self.err, 1)
     end
-    if crops == nil self.busy = false self.job = nil return false end
+    self.light_release("read")      # the picture is taken; classification needs no light
+    if crops == nil
+      if !j["test"] self.plaus_fail() end
+      self.busy = false
+      self.job = nil
+      if self.lw != nil self.lw.read_done() end
+      return false
+    end
     self.crops = crops
     if j["test"] self.test_crops = crops end
     self.idx = 0
@@ -558,8 +708,28 @@ class Ferraris
 
   def cmd_snap()
     if self.busy return tasmota.resp_cmnd_failed() end
+    var w = self.light_hold("cmd")
+    if w > 0
+      # light mode "read": take the pictures once the light has settled; result in the log
+      tasmota.set_timer(w, def ()
+        var r
+        try r = self.snap_files() except .. as e, m log("FER: snap error " + str(m), 1) end
+        self.light_release("cmd")
+        log("FER: " + json.dump({"FerrarisSnap": r != nil ? r : "failed"}), 2)
+      end, "ferraris")
+      return tasmota.resp_cmnd(json.dump({"FerrarisSnap": {"wait": w}}))
+    end
+    var r
+    try r = self.snap_files() except .. as e, m log("FER: snap error " + str(m), 1) end
+    self.light_release("cmd")
+    if r == nil return tasmota.resp_cmnd_failed() end
+    tasmota.resp_cmnd(json.dump({"FerrarisSnap": r}))
+  end
+
+  # FerrarisSnap: write the JPEG and the crop mosaic to the FS root; nil on camera error
+  def snap_files()
     var jpg = self.snap_jpeg()
-    if jpg == nil return tasmota.resp_cmnd_failed() end
+    if jpg == nil return nil end
     var f = open("/ferraris_snap.jpg", "wb")
     f.write(jpg)
     f.close()
@@ -571,16 +741,18 @@ class Ferraris
       f.write(m)
       f.close()
     end
-    tasmota.resp_cmnd(json.dump({"FerrarisSnap": {"jpg": size(jpg), "crops": n, "w": n * self.IN_W, "h": self.IN_H, "mode": self.cam_mode}}))
+    return {"jpg": size(jpg), "crops": n, "w": n * self.IN_W, "h": self.IN_H, "mode": self.cam_mode}
   end
 
   def cmd_rois(payload)
     if payload != nil && size(payload) > 0
       var r = self.clean_rois(json.load(payload))
       if r == nil return tasmota.resp_cmnd_error() end
+      var changed = json.dump(r) != json.dump(self.cfg["rois"])
       self.cfg["rois"] = r
       self.good = []
       self.save_cfg()
+      if changed && self.plaus != nil self.plaus.reconfigured() self.plaus_persist() end
     end
     tasmota.resp_cmnd(json.dump({"FerrarisRois": self.cfg["rois"]}))
   end
@@ -589,10 +761,18 @@ class Ferraris
     if payload != nil && size(payload) > 0
       var p = json.load(payload)
       if !isinstance(p, map) return tasmota.resp_cmnd_error() end
+      import global
+      var rows = p.find("rows", self.cfg["rows"])
+      var pv = global.FerrarisPlaus.validate(p, isinstance(rows, list) ? size(rows) : 0)
+      if pv[1] == nil pv = global.FerrarisLw.validate(p, global.FerrarisLw.settings(self.cfg)) end
+      if pv[1] != nil return tasmota.resp_cmnd(json.dump({"FerrarisSet": {"err": pv[1]}})) end
+      var lm = self.light_mode()
       for k : p.keys()
         if k != "rois" self.cfg[k] = p[k] end
       end
       self.save_cfg()
+      if self.light_mode() != lm self.light_apply() end
+      self.plaus_apply()
     end
     var c = {}
     for k : self.cfg.keys() if k != "rois" c[k] = self.cfg[k] end end
@@ -603,6 +783,204 @@ class Ferraris
     var s = int(payload)
     self.set_auto(s)
     tasmota.resp_cmnd(json.dump({"FerrarisAuto": s}))
+  end
+
+  ###################################################################### plausibility check
+  # Decisions in ferraris_plaus.be (pure, host-tested); here: settings, time, persistence, commands.
+
+  def now_utc()
+    var t = tasmota.rtc()["utc"]
+    return t >= self.TIME_MIN ? t : nil
+  end
+
+  # (re)create / reconfigure the check from self.cfg; at boot the stored state is loaded.
+  # Rows or digits per row changed: the accepted values are dropped.
+  def plaus_apply()
+    import global
+    if self.lw != nil self.lw.apply() end          # LoRaWAN settings (on/off, spacing, heartbeat)
+    var P = global.FerrarisPlaus
+    var rows = self.cfg["rows"]
+    if !isinstance(rows, list) rows = [] end
+    var s = P.settings(self.cfg, size(rows))
+    if !s["plaus"]
+      if self.plaus != nil
+        if self.plaus.dirty self.write_state() end
+        tasmota.remove_timer("ferraris_state")
+        log("FER: plausibility check off", 2)
+      end
+      self.plaus = nil
+      return
+    end
+    var rj = json.dump(rows)
+    if self.plaus == nil
+      self.plaus = P(s)
+      var m = self.read_json(self.STATE_FILE)
+      if m != nil && !self.plaus.load(m, rows)
+        log("FER: " + self.STATE_FILE + " is for other rows, accepted values reset", 2)
+        self.plaus.reset(nil)
+      end
+    else
+      self.plaus.configure(s)
+      if rj != self.plaus_rows
+        log("FER: rows changed, accepted values reset", 2)
+        self.plaus.reset(nil)
+      end
+    end
+    self.plaus_rows = rj
+    self.plaus_persist()
+  end
+
+  # one normal read: per row the raw digits, nil where uncertain (class N or conf < thr)
+  def plaus_feed(rows, res, thr)
+    var p = self.plaus
+    if size(rows) != size(p.regs) return end
+    var t = self.now_utc()
+    var k = 0
+    for i : 0 .. size(rows) - 1
+      var ds = []
+      for j : 1 .. rows[i]
+        var e = k < size(res) ? res[k] : nil
+        ds.push((e != nil && e[0] != 10 && e[1] >= thr) ? e[0] : nil)
+        k += 1
+      end
+      p.step(i, ds, t)
+    end
+  end
+
+  def plaus_fail()
+    if self.plaus == nil return end
+    self.plaus.fail(self.now_utc())
+    self.plaus_persist()
+  end
+
+  def plaus_status()
+    return self.plaus != nil ? self.plaus.status(self.cfg.find("names"), self.now_utc()) : nil
+  end
+
+  # write the state now if due, else set a timer for when it is (at most one write per 15 min,
+  # bootstrap / manual / re-base / reset / box change at once)
+  def plaus_persist()
+    var p = self.plaus
+    if p == nil return end
+    var now = tasmota.millis() / 1000
+    var w = p.save_wait(now)
+    if w == nil return end
+    tasmota.remove_timer("ferraris_state")
+    if w > 0
+      tasmota.set_timer(w * 1000 + 100, / -> self.plaus_persist(), "ferraris_state")
+      return
+    end
+    self.write_state()
+    p.saved(now)
+  end
+
+  # STATE_FILE holds only the accepted values; removed when there are none
+  def write_state()
+    import path
+    var p = self.plaus
+    try
+      if p.empty()
+        if path.exists(self.STATE_FILE) path.remove(self.STATE_FILE) self.st_writes += 1 end
+      else
+        var f = open(self.STATE_FILE, "w")
+        f.write(json.dump(p.state(self.cfg["rows"])))
+        f.close()
+        self.st_writes += 1
+      end
+      log("FER: accepted values saved", 3)
+    except .. as e, m
+      log("FER: cannot write " + self.STATE_FILE + " (" + str(m) + ")", 1)
+    end
+  end
+
+  # driver callback: a pending (throttled) change is written before a restart
+  def save_before_restart()
+    if self.plaus != nil && self.plaus.dirty
+      self.write_state()
+      self.plaus.saved(tasmota.millis() / 1000)
+    end
+  end
+
+  # Berry API for other code (e.g. a LoRaWAN uplink): accepted values only, per row
+  # [{"name","value" (count, nil = none yet),"kwh","time","since","corrected"}], nil if the check is off.
+  # ferraris.plaus.add_listener(def (i, reg) ... end) is called whenever an accepted value changes.
+  def accepted()
+    if self.plaus == nil return nil end
+    var l = self.plaus.accepted()
+    var names = self.cfg.find("names", [])
+    for i : 0 .. size(l) - 1 l[i]["name"] = i < size(names) ? str(names[i]) : str(i + 1) end
+    return l
+  end
+
+  # manual acceptance of row i (0-based); v: digits as text or int, nil = the last read of the row.
+  # Returns nil or an error text.
+  def accept_row(i, v)
+    import global
+    var p = self.plaus
+    if p == nil return "the plausibility check is off" end
+    if i < 0 || i >= size(p.regs) return "no such row" end
+    if v == nil || v == ""
+      v = p.regs[i]["raw"]
+      if v == nil return "no read of this row yet; give the value" end
+    end
+    var n = global.FerrarisPlaus.parse(v)
+    if n == nil return "the value must be digits only (read the meter)" end
+    var e = p.accept(i, n, self.now_utc(), self.cfg["rows"][i])
+    if e == nil
+      log(format("FER: row %i accepted manually: %i", i + 1, n), 2)
+      self.plaus_persist()
+    end
+    return e
+  end
+
+  # i: row (0-based), nil = all rows
+  def reset_rows(i)
+    var p = self.plaus
+    if p == nil return "the plausibility check is off" end
+    if i != nil && (i < 0 || i >= size(p.regs)) return "no such row" end
+    p.reset(i)
+    log("FER: accepted value reset (" + (i == nil ? "all rows" : "row " + str(i + 1)) + ")", 2)
+    self.plaus_persist()
+    return nil
+  end
+
+  def cmd_state()
+    if self.plaus == nil return tasmota.resp_cmnd(json.dump({"FerrarisState": "off"})) end
+    tasmota.resp_cmnd(json.dump({"FerrarisState": self.plaus_status()}))
+  end
+
+  def cmd_accept(idx, payload)
+    var e = self.accept_row(idx - 1, (payload != nil && size(payload) > 0) ? payload : nil)
+    if e != nil return tasmota.resp_cmnd(json.dump({"FerrarisAccept": {"err": e}})) end
+    tasmota.resp_cmnd(json.dump({"FerrarisAccept": self.plaus_status()[idx - 1]}))
+  end
+
+  def cmd_reset(idx)
+    var e = self.reset_rows(idx == 0 ? nil : idx - 1)
+    if e != nil return tasmota.resp_cmnd(json.dump({"FerrarisReset": {"err": e}})) end
+    tasmota.resp_cmnd(json.dump({"FerrarisReset": self.plaus_status()}))
+  end
+
+  # TEST HOOK, off by default: feeds a made-up read into the check as if it came from the camera.
+  # Enable for one boot with `Br ferraris.test_hook=true`. Payload {"raw":["059505","02003?"],"t":utc}
+  # ("?" = uncertain digit, "t" optional, default now). Not published, last reading untouched.
+  def cmd_inject(payload)
+    if !self.test_hook return tasmota.resp_cmnd(json.dump({"FerrarisInject": {"err": "test hook disabled"}})) end
+    if self.plaus == nil return tasmota.resp_cmnd(json.dump({"FerrarisInject": {"err": "check off"}})) end
+    var p = json.load(payload)
+    if !isinstance(p, map) || !isinstance(p.find("raw"), list) || size(p["raw"]) != size(self.plaus.regs)
+      return tasmota.resp_cmnd(json.dump({"FerrarisInject": {"err": "bad payload"}}))
+    end
+    var t = p.find("t", self.now_utc())
+    for i : 0 .. size(p["raw"]) - 1
+      var s = str(p["raw"][i])
+      var ds = []
+      for j : 0 .. size(s) - 1 ds.push(s[j] == "?" ? nil : int(s[j])) end
+      self.plaus.step(i, ds, t)
+    end
+    log("FER: TEST HOOK injected " + json.dump(p["raw"]), 2)
+    self.plaus_persist()
+    tasmota.resp_cmnd(json.dump({"FerrarisInject": self.plaus_status()}))
   end
 
   def auto_tick()
@@ -621,6 +999,9 @@ if global.contains("ferraris") && global.ferraris != nil
 else
   # Tasmota runs Berry in strict mode: a new global can't be created by plain assignment
   # inside a block, so set it through the global module
-  global.ferraris = Ferraris(tasmota.wd)
+  var wd = tasmota.wd           # reset when the nested load() below returns
+  load((size(wd) > 0 ? wd : "/") + "ferraris_plaus.be")      # defines the class FerrarisPlaus
+  load((size(wd) > 0 ? wd : "/") + "ferraris_lw.be")         # FerrarisLw, FerrarisLwApp (LoRaWAN)
+  global.ferraris = Ferraris(wd)
   load(global.ferraris.file("ferraris_ui.be"))
 end
