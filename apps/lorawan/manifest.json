@@ -1,0 +1,8 @@
+{
+  "name": "LoRaWAN node",
+  "version": "0x01010000",
+  "description": "LoRaWAN 1.0.x OTAA class A node (EU433 bridge or EU868/TTN) on Tasmota's LoRa driver, shared by other apps (global.lorawan)",
+  "author": "ameeuw",
+  "min_tasmota": "0x0F050000",
+  "features": ""
+}
