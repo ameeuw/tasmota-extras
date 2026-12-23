@@ -1,0 +1,8 @@
+{
+  "name": "Agent remote",
+  "version": "0x01020000",
+  "description": "Shows requests and info cards from Claude Code sessions with touch buttons (the choice goes back to a bridge on the computer), keeps an inbox, and asks sessions canned questions",
+  "author": "ameeuw",
+  "min_tasmota": "0x10010000",
+  "features": ""
+}
